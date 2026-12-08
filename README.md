@@ -68,9 +68,26 @@ w.finish()?; // writes the partial chunk and the end-of-stream marker
 Use `spawn_sink(sink, depth)` to write on a background thread, and `BatchSink` to plug in your
 own destination. Dictionary columns take their values once in `ChunkedTable::new`.
 
-## Parquet output (`parquet` feature)
+## Parquet (`parquet` feature)
 
-`features = ["parquet"]` adds `parquet::ParquetWriter`, a `BatchSink` that writes each batch as
+`features = ["parquet"]` adds Parquet input and output.
+
+**Reading:** `parquet::ParquetReader` is an iterator of `RecordBatch`, one per row group, read
+through [parquet2nanoarrow](https://github.com/yoavbendor/parquet2nanoarrow) (p2n, vendored). It takes
+an optional column projection, and `parquet::read_parquet(path, columns)` returns the schema and all
+batches at once. Dictionary-encoded string columns come back as plain `Utf8` (decoded). Scope:
+top-level columns; S3 and GZIP are not built in.
+
+```rust
+use rnanoarrow::parquet::ParquetReader;
+
+for batch in ParquetReader::open("run.parquet", Some(&["t_ns", "v"]))? {
+    let batch = batch?; // one row group
+    // ...
+}
+```
+
+**Writing:** `parquet::ParquetWriter` is a `BatchSink`, a `BatchSink` that writes each batch as
 one Parquet row group through [nanoarrow2parquet](https://github.com/yoavbendor/nanoarrow2parquet)
 (n2p). Batches reach the C++ writer through the Arrow C Data interface, without a copy. ZSTD is
 the default codec; dictionary columns are written as Parquet dictionary pages; the footer is
