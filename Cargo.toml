@@ -10,7 +10,8 @@ keywords = ["arrow", "nanoarrow", "columnar", "ffi", "ipc"]
 categories = ["data-structures", "external-ffi-bindings", "encoding"]
 
 [dependencies]
-# Zero runtime dependencies.
+# Zero runtime dependencies by default. The `parquet` feature adds zstd (C, built by zstd-sys).
+zstd-sys = { version = "2", optional = true, default-features = false }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
@@ -21,3 +22,6 @@ default = []
 # oracle so `cargo test --features c_nanoarrow_tests` runs bidirectional
 # C nanoarrow <-> rnanoarrow <-> C nanoarrow tests.
 c_nanoarrow_tests = ["dep:cc"]
+# Chunked Parquet output (`rnanoarrow::parquet`) through the bundled nanoarrow2parquet C++ writer.
+# Needs a C++23 compiler (GCC 13+ / Clang 16+); the default build stays pure Rust.
+parquet = ["dep:cc", "dep:zstd-sys"]

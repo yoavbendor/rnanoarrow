@@ -16,6 +16,8 @@ pub mod buffer;
 pub mod chunked;
 pub mod ffi;
 pub mod ipc;
+#[cfg(feature = "parquet")]
+pub mod parquet;
 pub mod schema;
 
 pub use chunked::{spawn_sink, BatchSink, ChunkedTable, ChunkedWriter, ThreadSink};

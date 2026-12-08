@@ -68,10 +68,33 @@ w.finish()?; // writes the partial chunk and the end-of-stream marker
 Use `spawn_sink(sink, depth)` to write on a background thread, and `BatchSink` to plug in your
 own destination. Dictionary columns take their values once in `ChunkedTable::new`.
 
+## Parquet output (`parquet` feature)
+
+`features = ["parquet"]` adds `parquet::ParquetWriter`, a `BatchSink` that writes each batch as
+one Parquet row group through [nanoarrow2parquet](https://github.com/yoavbendor/nanoarrow2parquet)
+(n2p). Batches reach the C++ writer through the Arrow C Data interface, without a copy. ZSTD is
+the default codec; dictionary columns are written as Parquet dictionary pages; the footer is
+written by `finish`, `close`, or on drop.
+
+```rust
+use rnanoarrow::parquet::{ParquetOptions, ParquetWriter};
+use rnanoarrow::{spawn_sink, ChunkedTable, ChunkedWriter};
+
+let pq = ParquetWriter::create("run.parquet", &schema, ParquetOptions::default())?;
+let mut w = ChunkedWriter::new(ChunkedTable::new(schema, 1 << 16, vec![])?, spawn_sink(pq, 4));
+// ... push rows ...
+w.finish()?.join()?; // last row group and the footer, written on the sink's thread
+```
+
+The feature compiles vendored C and C++ (`vendor/`, see `vendor/README.md`) with the `cc` crate:
+it needs a C++23 compiler (GCC 13 or Clang 17) and no CMake. Without the feature the crate stays
+pure Rust.
+
 ## Tests
 ```
 cargo test                                # pure Rust, including corrupt/truncated-stream fuzzing
 cargo test --features c_nanoarrow_tests   # bidirectional vs bundled Apache C nanoarrow + nanoarrow_ipc
+RNANOARROW_PYTHON=python3 cargo test --features parquet   # Parquet files read back by pyarrow (and duckdb if installed)
 RNANOARROW_FUZZ_ITERS=1000000 cargo test --release --test hardening corrupted   # longer fuzz run
 ```
 The oracle tests run these cycles:
