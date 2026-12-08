@@ -572,3 +572,35 @@ fn fixed_size_binary_width_is_never_negative() {
     assert_eq!(DataType::FixedSizeBinary(-1).byte_width(), None);
     assert!(DataType::from_c_format("w:-3").is_err());
 }
+
+/// Export hands C the crate's own buffers: every `ArrowArray.buffers[i]` is the address of the
+/// corresponding `Buffer64`, for validity, values, offsets, data and dictionary values.
+#[test]
+fn export_is_zero_copy() {
+    let prim =
+        Column::from_nullable_primitive::<f64>(DataType::Float64, &[Some(1.0), None, Some(3.0)]);
+    let s = Column::from_opt_strs(&[Some("ab"), None, Some("cde")]);
+    let d = dict_col(&[Some(1), None, Some(0)], &["x", "y"]);
+    let schema = Schema::new(vec![
+        Field::new("p", prim.data_type.clone(), true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("d", d.data_type.clone(), true),
+    ]);
+    let batch = RecordBatch::try_new(schema, vec![prim, s, d]).unwrap();
+    let (arr, _sch) = export_record_batch(&batch).unwrap();
+    let buf =
+        |a: *mut rnanoarrow::ArrowArray, i: usize| unsafe { *(*a).buffers.add(i) as *const u8 };
+    let child = |i: usize| unsafe { *arr.children.add(i) };
+
+    let (p, s, d) = (&batch.columns[0], &batch.columns[1], &batch.columns[2]);
+    assert_eq!(buf(child(0), 0), p.validity.as_ref().unwrap().as_ptr());
+    assert_eq!(buf(child(0), 1), p.values.as_ptr());
+    assert_eq!(buf(child(1), 0), s.validity.as_ref().unwrap().as_ptr());
+    assert_eq!(buf(child(1), 1), s.offsets.as_ref().unwrap().as_ptr());
+    assert_eq!(buf(child(1), 2), s.values.as_ptr());
+    assert_eq!(buf(child(2), 1), d.values.as_ptr());
+    let dict = d.dictionary.as_ref().unwrap();
+    let dict_arr = unsafe { (*child(2)).dictionary };
+    assert_eq!(buf(dict_arr, 1), dict.offsets.as_ref().unwrap().as_ptr());
+    assert_eq!(buf(dict_arr, 2), dict.values.as_ptr());
+}
