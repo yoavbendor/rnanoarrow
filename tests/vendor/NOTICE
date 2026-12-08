@@ -1,3 +1,10 @@
-tests/vendor contains Apache nanoarrow (nanoarrow.c, nanoarrow_ipc.c, nanoarrow/*.h) and
-flatcc headers, bundled test-only as an interoperability oracle. Apache-2.0 / flatcc licenses
-apply to those files; see https://github.com/apache/arrow-nanoarrow.
+tests/vendor holds third-party C code bundled for testing only: it is compiled solely under the
+`c_nanoarrow_tests` feature, as an interoperability oracle, and is never part of the library.
+
+- nanoarrow.c, nanoarrow_ipc.c, nanoarrow/*.h: Apache Arrow nanoarrow
+  (https://github.com/apache/arrow-nanoarrow), Apache License 2.0.
+  See LICENSE-nanoarrow.txt and NOTICE-nanoarrow.txt (copied unchanged from upstream).
+- flatcc.c, flatcc/: flatcc by Mikkel F. Jørgensen, dvide.com
+  (https://github.com/dvidelabs/flatcc), Apache License 2.0.
+  See LICENSE-flatcc.txt (copied unchanged from upstream); nanoarrow's LICENSE-nanoarrow.txt
+  also lists it.

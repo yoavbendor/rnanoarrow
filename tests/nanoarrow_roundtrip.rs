@@ -54,6 +54,7 @@ fn build_rust_sample_batch() -> RecordBatch {
     RecordBatch::try_new(schema, cols).expect("valid sample RecordBatch")
 }
 
+#[cfg_attr(not(feature = "c_nanoarrow_tests"), allow(dead_code))]
 /// Sample batch minus the dictionary column (C `nanoarrow_ipc` writer does not support dictionaries).
 fn without_dict(b: &RecordBatch) -> RecordBatch {
     let mut schema = b.schema.clone();
@@ -61,9 +62,25 @@ fn without_dict(b: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(schema, b.columns[..6].to_vec()).unwrap()
 }
 
-fn assert_sample_batch_values(batch: &RecordBatch) {
+/// Which variant of the sample batch a leg is expected to carry.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sample {
+    /// All 7 columns, including the `cat` dictionary column.
+    WithDict,
+    /// The 6 non-dictionary columns (legs through the C IPC writer, which rejects dictionaries).
+    NoDict,
+}
+
+fn assert_sample_batch_values(batch: &RecordBatch, which: Sample) {
     assert_eq!(batch.num_rows, 4);
-    assert!(batch.columns.len() == 7 || batch.columns.len() == 6);
+    let names: Vec<&str> = batch.schema.fields.iter().map(|f| f.name.as_str()).collect();
+    let mut expected = vec!["t_ns", "code", "kind", "val", "flag", "label"];
+    if which == Sample::WithDict {
+        expected.push("cat");
+    }
+    assert_eq!(names, expected, "{which:?} leg has the wrong schema");
+    assert_eq!(batch.columns.len(), expected.len());
+    batch.validate().expect("sample batch validates");
 
     assert_eq!(batch.columns[0].values_typed::<u64>(), &[100, 250, 500, 1000]);
     assert_eq!(batch.columns[1].values_typed::<u16>(), &[7, 42, 7, 999]);
@@ -92,10 +109,23 @@ fn assert_sample_batch_values(batch: &RecordBatch) {
     assert_eq!(c5.str_at(2), None);
     assert_eq!(c5.str_at(3), Some("delta_long"));
 
-    if batch.columns.len() == 6 {
+    if which == Sample::NoDict {
+        assert!(batch
+            .columns
+            .iter()
+            .all(|c| !matches!(c.data_type, DataType::Dictionary { .. })));
         return;
     }
     let c6 = &batch.columns[6];
+    assert_eq!(
+        c6.data_type,
+        DataType::Dictionary {
+            index_type: Box::new(DataType::UInt16),
+            value_type: Box::new(DataType::Utf8),
+            ordered: false,
+        }
+    );
+    assert_eq!(c6.dictionary.as_ref().unwrap().len, 3);
     assert_eq!(c6.str_at(0), Some("Sync"));
     assert_eq!(c6.str_at(1), Some("Follow_Up"));
     assert_eq!(c6.str_at(2), Some("Sync"));
@@ -131,14 +161,14 @@ fn pure_rust_ffi_and_offset_slice_roundtrip() {
     let batch = build_rust_sample_batch();
     let orig_ts_ptr = batch.columns[0].values.as_ptr();
 
-    let (c_arr, c_schema) = export_record_batch(&batch);
+    let (c_arr, c_schema) = export_record_batch(&batch).unwrap();
     let imported = unsafe { import_record_batch(c_arr, &c_schema) }.expect("import_record_batch");
     assert_eq!(
         imported.columns[0].values.as_ptr(),
         orig_ts_ptr,
         "FFI export -> import must share the exact buffer pointer without copying"
     );
-    assert_sample_batch_values(&imported);
+    assert_sample_batch_values(&imported, Sample::WithDict);
     assert_eq!(
         imported.schema.metadata,
         vec![("producer".to_string(), "rnanoarrow".to_string())]
@@ -147,7 +177,7 @@ fn pure_rust_ffi_and_offset_slice_roundtrip() {
     // Also test non-zero ArrowArray.offset on primitive, bool, and utf8 columns.
     let utf8_col = Column::from_opt_strs(&[Some("skip0"), None, Some("keep2"), Some("keep3")]);
     let utf8_field = Field::new("s", DataType::Utf8, true);
-    let mut raw_col = export_column(&utf8_col);
+    let mut raw_col = export_column(&utf8_col).unwrap();
     let raw_field = export_field(&utf8_field);
     raw_col.offset = 1;
     raw_col.length = 3;
@@ -176,7 +206,7 @@ fn pure_rust_ipc_zero_copy_alignment_and_multi_batch() {
     assert_eq!(batches.len(), 2);
 
     for batch in &batches {
-        assert_sample_batch_values(batch);
+        assert_sample_batch_values(batch, Sample::WithDict);
         for (idx, col) in batch.columns.iter().enumerate() {
             if !col.values.is_empty() {
                 let p = col.values.as_ptr() as usize;
@@ -254,6 +284,183 @@ mod c_nanoarrow_oracle {
             out_len: *mut usize,
         ) -> c_int;
         fn cna_free_bytes(ptr: *mut u8);
+        fn cna_validate_full(array: *const ArrowArray, schema: *const ArrowSchema) -> c_int;
+    }
+
+    /// Decode IPC bytes with C `nanoarrow_ipc`, validating each batch FULL in C, then import
+    /// the batches into rnanoarrow over the C Stream interface.
+    fn c_ipc_read_validated(bytes: &[u8]) -> (Schema, Vec<RecordBatch>) {
+        // Pass 1: FULL validation of every batch in C.
+        let mut st = ArrowArrayStream::empty();
+        assert_eq!(unsafe { cna_ipc_bytes_to_stream(bytes.as_ptr(), bytes.len(), &mut st) }, 0);
+        let mut sch = ArrowSchema::empty();
+        assert_eq!(unsafe { (st.get_schema.unwrap())(&mut st, &mut sch) }, 0);
+        loop {
+            let mut arr = ArrowArray::empty();
+            let rc = unsafe { (st.get_next.unwrap())(&mut st, &mut arr) };
+            assert_eq!(rc, 0, "C nanoarrow_ipc get_next failed");
+            if arr.is_released() {
+                break;
+            }
+            assert_eq!(unsafe { cna_validate_full(&arr, &sch) }, 0, "C FULL validation failed");
+        }
+        drop(st);
+        // Pass 2: import through the C Stream interface.
+        let mut st = ArrowArrayStream::empty();
+        assert_eq!(unsafe { cna_ipc_bytes_to_stream(bytes.as_ptr(), bytes.len(), &mut st) }, 0);
+        unsafe { import_array_stream(st) }.expect("import C IPC stream")
+    }
+
+    fn strs(c: &Column) -> Vec<Option<String>> {
+        (0..c.len).map(|r| c.str_at(r).map(str::to_string)).collect()
+    }
+
+    fn dict_of(indices: &[Option<u16>], values: &[&str]) -> Column {
+        let idx: Vec<u16> = indices.iter().map(|i| i.unwrap_or(0)).collect();
+        let mut bm = rnanoarrow::BitmapBuilder::with_capacity(indices.len());
+        for i in indices {
+            bm.push(i.is_some());
+        }
+        let (bits, nulls) = bm.finish();
+        Column::from_dictionary(
+            DataType::UInt16,
+            indices.len(),
+            (nulls > 0).then_some(bits),
+            nulls,
+            Buffer64::from_slice(&idx),
+            Column::from_strs(values),
+            false,
+        )
+    }
+
+    fn opt(v: &[Option<&str>]) -> Vec<Option<String>> {
+        v.iter().map(|s| s.map(str::to_string)).collect()
+    }
+
+    /// Dictionary column with null indices: C FULL validation over C Data and through C IPC.
+    #[test]
+    fn dictionary_with_nulls_through_c() {
+        let col = dict_of(&[Some(2), None, Some(0), None, Some(1)], &["a", "b", "c"]);
+        let schema = Schema::new(vec![Field::new("d", col.data_type.clone(), true)]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![col]).unwrap();
+
+        let (arr, sch) = export_record_batch(&batch).unwrap();
+        assert_eq!(unsafe { cna_validate_full(&arr, &sch) }, 0);
+
+        let bytes = write_ipc_stream(Vec::new(), &schema, &[batch]).unwrap();
+        let (s, bs) = c_ipc_read_validated(&bytes);
+        assert_eq!(s, schema);
+        assert_eq!(
+            strs(&bs[0].columns[0]),
+            opt(&[Some("c"), None, Some("a"), None, Some("b")])
+        );
+    }
+
+    /// Batches with different dictionaries: rnanoarrow writes replacement DictionaryBatches and
+    /// C `nanoarrow_ipc` must decode each batch against the dictionary in force for it.
+    #[test]
+    fn changing_dictionaries_through_c_ipc_reader() {
+        let ty = dict_of(&[Some(0)], &["x"]).data_type;
+        let schema = Schema::new(vec![Field::new("d", ty, true)]);
+        let batches = [
+            dict_of(&[Some(0), Some(1)], &["Sync", "Follow_Up"]),
+            dict_of(&[Some(1), Some(1), None], &["Pdelay_Req", "Announce"]),
+            dict_of(&[Some(1), Some(1), None], &["Pdelay_Req", "Announce"]),
+            dict_of(&[Some(2), Some(0)], &["p", "q", "r"]),
+        ]
+        .map(|c| RecordBatch::try_new(schema.clone(), vec![c]).unwrap());
+        let bytes = write_ipc_stream(Vec::new(), &schema, &batches).unwrap();
+
+        let (_, bs) = c_ipc_read_validated(&bytes);
+        assert_eq!(bs.len(), 4);
+        assert_eq!(strs(&bs[0].columns[0]), opt(&[Some("Sync"), Some("Follow_Up")]));
+        assert_eq!(strs(&bs[1].columns[0]), opt(&[Some("Announce"), Some("Announce"), None]));
+        assert_eq!(strs(&bs[2].columns[0]), strs(&bs[1].columns[0]));
+        assert_eq!(strs(&bs[3].columns[0]), opt(&[Some("r"), Some("p")]));
+    }
+
+    /// LargeUtf8 over C Data (FULL validation) and through the C IPC reader and writer.
+    #[test]
+    fn large_utf8_through_c() {
+        let items = [Some("alpha"), None, Some(""), Some("δέλτα")];
+        let mut offs = vec![0i64];
+        let mut data = Vec::new();
+        let mut bm = rnanoarrow::BitmapBuilder::new();
+        for s in items {
+            data.extend_from_slice(s.unwrap_or("").as_bytes());
+            offs.push(data.len() as i64);
+            bm.push(s.is_some());
+        }
+        let (bits, nulls) = bm.finish();
+        let col = Column {
+            data_type: DataType::LargeUtf8,
+            len: 4,
+            null_count: nulls,
+            validity: Some(bits),
+            offsets: Some(Buffer64::from_slice(&offs)),
+            values: Buffer64::from_bytes(&data),
+            dictionary: None,
+        };
+        let schema = Schema::new(vec![Field::new("l", DataType::LargeUtf8, true)]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![col]).unwrap();
+        let (arr, sch) = export_record_batch(&batch).unwrap();
+        assert_eq!(unsafe { cna_validate_full(&arr, &sch) }, 0);
+
+        let bytes = write_ipc_stream(Vec::new(), &schema, std::slice::from_ref(&batch)).unwrap();
+        let (_, bs) = c_ipc_read_validated(&bytes);
+        assert_eq!(strs(&bs[0].columns[0]), opt(&items));
+
+        // C IPC writer -> rnanoarrow zero-copy reader.
+        let mut st = export_array_stream(schema.clone(), vec![Ok(batch)]);
+        let (mut p, mut n) = (std::ptr::null_mut(), 0usize);
+        assert_eq!(unsafe { cna_stream_to_ipc_bytes(&mut st, &mut p, &mut n) }, 0);
+        let buf = Buffer64::from_bytes(unsafe { std::slice::from_raw_parts(p, n) });
+        unsafe { cna_free_bytes(p) };
+        let (_, bs) = read_ipc_stream_zero_copy(&buf).unwrap();
+        assert_eq!(strs(&bs[0].columns[0]), opt(&items));
+    }
+
+    /// A C-built batch sliced on the C side (struct offset, plus an extra offset on one child):
+    /// rnanoarrow must honour both offsets, and its re-export must pass C FULL validation.
+    #[test]
+    fn c_side_sliced_batch_imports_and_reexports() {
+        let mut c_arr = ArrowArray::empty();
+        let mut c_schema = ArrowSchema::empty();
+        assert_eq!(unsafe { cna_make_sample_batch(&mut c_arr, &mut c_schema) }, 0);
+        // Rows 1..4 of the 4-row sample: struct offset 1, length 3.
+        c_arr.offset = 1;
+        c_arr.length = 3;
+        let b = unsafe { import_record_batch(c_arr, &c_schema) }.expect("import sliced batch");
+        assert_eq!(b.num_rows, 3);
+        assert_eq!(b.columns[0].values_typed::<u64>(), &[250, 500, 1000]);
+        assert_eq!(b.columns[1].values_typed::<u16>(), &[42, 7, 999]);
+        assert_eq!(b.columns[3].null_count, 1);
+        assert!(!b.columns[3].is_valid(0));
+        assert_eq!(
+            (0..3).map(|i| b.columns[4].bool_at(i)).collect::<Vec<_>>(),
+            vec![Some(false), Some(true), Some(true)]
+        );
+        assert_eq!(strs(&b.columns[5]), opt(&[Some("beta"), None, Some("delta_long")]));
+        assert_eq!(strs(&b.columns[6]), opt(&[Some("Follow_Up"), Some("Sync"), Some("Pdelay_Req")]));
+
+        let (arr, sch) = export_record_batch(&b).unwrap();
+        assert_eq!(unsafe { cna_validate_full(&arr, &sch) }, 0);
+
+        // Child-level offset on top of the struct offset: shift only the `t_ns` child by one and
+        // shrink the struct so it still fits inside every child.
+        let mut c_arr = ArrowArray::empty();
+        let mut c_schema = ArrowSchema::empty();
+        assert_eq!(unsafe { cna_make_sample_batch(&mut c_arr, &mut c_schema) }, 0);
+        unsafe {
+            let t = *c_arr.children.add(0);
+            (*t).offset = 1;
+            (*t).length = 3;
+        }
+        c_arr.offset = 1;
+        c_arr.length = 2;
+        let b = unsafe { import_record_batch(c_arr, &c_schema) }.unwrap();
+        assert_eq!(b.columns[0].values_typed::<u64>(), &[500, 1000]);
+        assert_eq!(b.columns[1].values_typed::<u16>(), &[42, 7]);
     }
 
     /// Cycle 1: `C nanoarrow -> rnanoarrow (zero-copy) -> C nanoarrow` over C Data ABI.
@@ -283,10 +490,10 @@ mod c_nanoarrow_oracle {
             batch.schema.metadata,
             vec![("producer".to_string(), "c-nanoarrow".to_string())]
         );
-        assert_sample_batch_values(&batch);
+        assert_sample_batch_values(&batch, Sample::WithDict);
 
         // Re-export back to C nanoarrow and run FULL validation + value check!
-        let (re_arr, re_schema) = export_record_batch(&batch);
+        let (re_arr, re_schema) = export_record_batch(&batch).unwrap();
         let vrc = unsafe { cna_validate_and_check_sample_batch(&re_arr, &re_schema) };
         assert_eq!(
             vrc, 0,
@@ -302,7 +509,7 @@ mod c_nanoarrow_oracle {
         let batch2 = build_rust_sample_batch();
 
         // Direct FFI check in C nanoarrow
-        let (c_arr, c_schema) = export_record_batch(&batch1);
+        let (c_arr, c_schema) = export_record_batch(&batch1).unwrap();
         let rc = unsafe { cna_validate_and_check_sample_batch(&c_arr, &c_schema) };
         assert_eq!(
             rc, 0,
@@ -333,8 +540,8 @@ mod c_nanoarrow_oracle {
             unsafe { import_array_stream(c_read_stream) }.expect("import C IPC stream");
         assert_eq!(imp_schema, nb1.schema);
         assert_eq!(imp_batches.len(), 2);
-        assert_sample_batch_values(&imp_batches[0]);
-        assert_sample_batch_values(&imp_batches[1]);
+        assert_sample_batch_values(&imp_batches[0], Sample::NoDict);
+        assert_sample_batch_values(&imp_batches[1], Sample::NoDict);
     }
 
     /// Cycle 3: `rnanoarrow IPC writer -> C nanoarrow_ipc reader + FULL validator -> C nanoarrow_ipc writer -> rnanoarrow zero-copy IPC reader`.
@@ -395,8 +602,8 @@ mod c_nanoarrow_oracle {
             .expect("rnanoarrow zero-copy decode of C nanoarrow_ipc stream");
         assert_eq!(final_schema, nb.schema);
         assert_eq!(final_batches.len(), 2);
-        assert_sample_batch_values(&final_batches[0]);
-        assert_sample_batch_values(&final_batches[1]);
+        assert_sample_batch_values(&final_batches[0], Sample::NoDict);
+        assert_sample_batch_values(&final_batches[1], Sample::NoDict);
     }
 
     /// Cycle 4: Every supported primitive, binary, fixed-size binary, and dictionary type

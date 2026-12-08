@@ -308,7 +308,15 @@ unsafe extern "C" fn release_array_cb(array: *mut ArrowArray) {
 }
 
 /// Export a [`Column`] into an [`ArrowArray`] with zero copy (retains `Buffer64` `Arc`s until released).
-pub fn export_column(col: &Column) -> ArrowArray {
+///
+/// The column is checked with [`Column::validate`] first: the C side trusts the buffer sizes
+/// implied by `length`, so an inconsistent column would let it read out of bounds.
+pub fn export_column(col: &Column) -> Result<ArrowArray, String> {
+    col.validate()?;
+    Ok(export_column_unchecked(col))
+}
+
+fn export_column_unchecked(col: &Column) -> ArrowArray {
     let mut keepalive = Vec::with_capacity(3);
     let mut buffer_ptrs = Vec::with_capacity(3);
 
@@ -350,7 +358,7 @@ pub fn export_column(col: &Column) -> ArrowArray {
     }
 
     let dict_ptr = match &col.dictionary {
-        Some(d) => Box::into_raw(Box::new(export_column(d))),
+        Some(d) => Box::into_raw(Box::new(export_column_unchecked(d))),
         None => ptr::null_mut(),
     };
 
@@ -383,20 +391,24 @@ pub fn export_column(col: &Column) -> ArrowArray {
     }
 }
 
-/// Export a [`RecordBatch`] into a top-level Struct `(`ArrowArray`, `ArrowSchema`)` pair with zero copy.
-pub fn export_record_batch(batch: &RecordBatch) -> (ArrowArray, ArrowSchema) {
+/// Export a [`RecordBatch`] into a top-level Struct `(ArrowArray, ArrowSchema)` pair with zero copy.
+///
+/// The batch is checked with [`RecordBatch::validate`] first (see [`export_column`]).
+pub fn export_record_batch(batch: &RecordBatch) -> Result<(ArrowArray, ArrowSchema), String> {
+    batch.validate()?;
     let schema = export_schema(&batch.schema);
     let array = export_batch_array_only(batch);
-    (array, schema)
+    Ok((array, schema))
 }
 
+/// `batch` must already have passed [`RecordBatch::validate`].
 fn export_batch_array_only(batch: &RecordBatch) -> ArrowArray {
     // Top-level struct array has 1 validity buffer (null -> all valid) and N children.
     let buffer_ptrs = vec![ptr::null()];
     let children_ptrs: Vec<*mut ArrowArray> = batch
         .columns
         .iter()
-        .map(|c| Box::into_raw(Box::new(export_column(c))))
+        .map(|c| Box::into_raw(Box::new(export_column_unchecked(c))))
         .collect();
     let n_children = children_ptrs.len() as i64;
 
@@ -461,9 +473,22 @@ unsafe extern "C" fn stream_get_next_cb(
             0
         }
         Some(Ok(batch)) => {
-            let exported = export_batch_array_only(&batch);
-            unsafe { ptr::write(out, exported) };
-            0
+            let checked = if batch.schema.fields != st.schema.fields {
+                Err("batch schema does not match the stream schema".to_string())
+            } else {
+                batch.validate()
+            };
+            match checked {
+                Ok(()) => {
+                    let exported = export_batch_array_only(&batch);
+                    unsafe { ptr::write(out, exported) };
+                    0
+                }
+                Err(msg) => {
+                    st.last_error = CString::new(msg).ok();
+                    libc_einval()
+                }
+            }
         }
         Some(Err(msg)) => {
             st.last_error = CString::new(msg).ok();
@@ -549,8 +574,9 @@ pub unsafe fn import_field(schema: &ArrowSchema) -> Result<Field, String> {
         String::new()
     } else {
         unsafe { CStr::from_ptr(schema.name) }
-            .to_string_lossy()
-            .into_owned()
+            .to_str()
+            .map_err(|e| format!("invalid UTF-8 in ArrowSchema.name: {e}"))?
+            .to_string()
     };
     let metadata = unsafe { decode_c_metadata(schema.metadata)? };
     let nullable = (schema.flags & ARROW_FLAG_NULLABLE) != 0;
@@ -591,7 +617,11 @@ pub unsafe fn import_schema(schema: &ArrowSchema) -> Result<Schema, String> {
         return Err(format!("expected top-level `+s` RecordBatch schema, got `{fmt}`"));
     }
     let metadata = unsafe { decode_c_metadata(schema.metadata)? };
-    let n = schema.n_children.max(0) as usize;
+    let n = usize::try_from(schema.n_children)
+        .map_err(|_| format!("negative ArrowSchema.n_children {}", schema.n_children))?;
+    if n > 0 && schema.children.is_null() {
+        return Err(format!("ArrowSchema has {n} children but a null children pointer"));
+    }
     let mut fields = Vec::with_capacity(n);
     for i in 0..n {
         let ch = unsafe { *schema.children.add(i) };
@@ -603,18 +633,30 @@ pub unsafe fn import_schema(schema: &ArrowSchema) -> Result<Schema, String> {
     Ok(Schema { fields, metadata })
 }
 
+/// Validity bitmap for rows `offset .. offset + len` of a foreign bitmap.
+///
+/// The C Data Interface lets producers omit the bitmap only when there are no nulls, so a null
+/// pointer with a non-zero `null_count` is an error rather than "all valid".
 fn slice_validity_with_offset(
     raw_ptr: *const u8,
     offset: usize,
     len: usize,
     null_count_hint: i64,
     owner: &Arc<dyn Send + Sync>,
-) -> (Option<Buffer64>, usize) {
-    if raw_ptr.is_null() || len == 0 {
-        return (None, 0);
+) -> Result<(Option<Buffer64>, usize), String> {
+    if len == 0 {
+        return Ok((None, 0));
+    }
+    if raw_ptr.is_null() {
+        if null_count_hint > 0 {
+            return Err(format!(
+                "null_count is {null_count_hint} but the validity buffer is null"
+            ));
+        }
+        return Ok((None, 0));
     }
     if offset == 0 {
-        let byte_len = (len + 7) / 8;
+        let byte_len = len.div_ceil(8);
         let nc = if null_count_hint >= 0 {
             null_count_hint as usize
         } else {
@@ -622,66 +664,161 @@ fn slice_validity_with_offset(
             (0..len).filter(|&i| !bitmap_get(sl, i)).count()
         };
         if nc == 0 {
-            return (None, 0);
+            return Ok((None, 0));
         }
         let buf = unsafe { Buffer64::from_foreign(raw_ptr, byte_len, owner.clone()) };
-        (Some(buf), nc)
+        Ok((Some(buf), nc))
     } else {
         // Non-zero bit offset: re-pack bitmap cleanly to offset 0.
-        let total_bytes = (offset + len + 7) / 8;
+        let total_bytes = (offset + len).div_ceil(8);
         let sl = unsafe { std::slice::from_raw_parts(raw_ptr, total_bytes) };
         let mut bm = crate::buffer::BitmapBuilder::with_capacity(len);
         for i in 0..len {
             bm.push(bitmap_get(sl, offset + i));
         }
         let (buf, nc) = bm.finish();
-        ((nc > 0).then_some(buf), nc)
+        Ok(((nc > 0).then_some(buf), nc))
     }
 }
 
+/// Re-pack `len` bits starting at bit `offset` into a fresh offset-0 bitmap.
+fn repack_bits(raw_ptr: *const u8, offset: usize, len: usize) -> Buffer64 {
+    let sl = unsafe { std::slice::from_raw_parts(raw_ptr, (offset + len).div_ceil(8)) };
+    let mut bm = crate::buffer::BitmapBuilder::with_capacity(len);
+    for i in 0..len {
+        bm.push(bitmap_get(sl, offset + i));
+    }
+    bm.finish().0
+}
+
+/// Import a variable-width array (`O` = `i32` or `i64` offsets) rows `offset .. offset + len`.
+unsafe fn import_var_width<O>(
+    arr_offs: *const u8,
+    arr_data: *const u8,
+    offset: usize,
+    len: usize,
+    owner: &Arc<dyn Send + Sync>,
+) -> Result<(Buffer64, Buffer64), String>
+where
+    O: crate::buffer::ArrowPrimitive + Into<i64> + TryFrom<i64>,
+{
+    let width = std::mem::size_of::<O>();
+    if arr_offs.is_null() {
+        return Err("null offsets buffer on variable-width ArrowArray".into());
+    }
+    if (arr_offs as usize) % width != 0 {
+        return Err(format!("offsets buffer is not {width}-byte aligned"));
+    }
+    let offs_slice =
+        unsafe { std::slice::from_raw_parts((arr_offs as *const O).add(offset), len + 1) };
+    let base: i64 = offs_slice[0].into();
+    let end: i64 = offs_slice[len].into();
+    if base < 0 || end < base {
+        return Err(format!("invalid offsets range {base}..{end}"));
+    }
+    let base_byte = usize::try_from(base).map_err(|_| "offset does not fit usize")?;
+    let end_byte = usize::try_from(end).map_err(|_| "offset does not fit usize")?;
+    let data_len = end_byte - base_byte;
+    if data_len > 0 && arr_data.is_null() {
+        return Err("null data buffer on non-empty variable-width ArrowArray".into());
+    }
+    if offset == 0 && base_byte == 0 {
+        let obuf = unsafe { Buffer64::from_foreign(arr_offs, (len + 1) * width, owner.clone()) };
+        let vbuf = unsafe { Buffer64::from_foreign(arr_data, end_byte, owner.clone()) };
+        Ok((obuf, vbuf))
+    } else {
+        let mut norm = crate::buffer::Vec64::<O>::with_capacity(len + 1);
+        for &o in offs_slice {
+            let v: i64 = o.into();
+            // `v - base` is >= 0 for monotonic offsets; validate() rejects the rest afterwards.
+            let rel = O::try_from(v - base).map_err(|_| "offset out of range")?;
+            norm.push(rel);
+        }
+        let vbuf = if data_len == 0 {
+            Buffer64::empty()
+        } else {
+            unsafe { Buffer64::from_foreign(arr_data.add(base_byte), data_len, owner.clone()) }
+        };
+        Ok((norm.into_buffer(), vbuf))
+    }
+}
+
+/// Import one column.
+///
+/// `parent_offset` is the offset of an enclosing struct array (the C Data Interface applies it on
+/// top of the child's own offset); `len` is the number of rows to take.
 unsafe fn import_column_ref(
     arr: &ArrowArray,
     data_type: &DataType,
     owner: &Arc<dyn Send + Sync>,
+    parent_offset: usize,
+    len: usize,
 ) -> Result<Column, String> {
     if arr.is_released() {
         return Err("cannot import released ArrowArray".into());
     }
-    let len = usize::try_from(arr.length).map_err(|_| "negative ArrowArray.length")?;
-    let offset = usize::try_from(arr.offset).map_err(|_| "negative ArrowArray.offset")?;
+    let own_len = usize::try_from(arr.length).map_err(|_| "negative ArrowArray.length")?;
+    let own_offset = usize::try_from(arr.offset).map_err(|_| "negative ArrowArray.offset")?;
     let n_bufs = usize::try_from(arr.n_buffers).map_err(|_| "negative ArrowArray.n_buffers")?;
+    if n_bufs > 0 && arr.buffers.is_null() {
+        return Err(format!("ArrowArray has {n_bufs} buffers but a null buffers pointer"));
+    }
+    let end = parent_offset
+        .checked_add(len)
+        .ok_or("ArrowArray offset + length overflows")?;
+    if end > own_len {
+        return Err(format!(
+            "ArrowArray of length {own_len} cannot supply rows {parent_offset}..{end}"
+        ));
+    }
+    let offset = own_offset
+        .checked_add(parent_offset)
+        .ok_or("ArrowArray offset overflows")?;
+    // A parent slice makes the producer's null_count meaningless for our rows: recount.
+    let null_hint = if parent_offset == 0 && len == own_len {
+        arr.null_count
+    } else {
+        -1
+    };
 
+    let need_bufs = |n: usize, what: &str| -> Result<(), String> {
+        if n_bufs < n {
+            Err(format!("{what} ArrowArray needs {n} buffers, got {n_bufs}"))
+        } else {
+            Ok(())
+        }
+    };
     let buf_ptr = |idx: usize| -> *const u8 {
-        if idx >= n_bufs || arr.buffers.is_null() {
+        if idx >= n_bufs {
             ptr::null()
         } else {
             unsafe { (*arr.buffers.add(idx)) as *const u8 }
         }
     };
+    let values_ptr = |what: &str| -> Result<*const u8, String> {
+        let p = buf_ptr(1);
+        if p.is_null() && len > 0 {
+            Err(format!("null values buffer on non-empty {what} ArrowArray"))
+        } else {
+            Ok(p)
+        }
+    };
 
-    match data_type {
-        DataType::Null => Ok(Column::new_null(len)),
+    let col = match data_type {
+        DataType::Null => Column::new_null(len),
         DataType::Bool => {
-            if n_bufs < 2 {
-                return Err(format!("Bool ArrowArray needs 2 buffers, got {n_bufs}"));
-            }
+            need_bufs(2, "Bool")?;
             let (validity, null_count) =
-                slice_validity_with_offset(buf_ptr(0), offset, len, arr.null_count, owner);
+                slice_validity_with_offset(buf_ptr(0), offset, len, null_hint, owner)?;
+            let vp = values_ptr("Bool")?;
             let vals = if len == 0 {
                 Buffer64::empty()
             } else if offset == 0 {
-                unsafe { Buffer64::from_foreign(buf_ptr(1), (len + 7) / 8, owner.clone()) }
+                unsafe { Buffer64::from_foreign(vp, len.div_ceil(8), owner.clone()) }
             } else {
-                let sl = unsafe {
-                    std::slice::from_raw_parts(buf_ptr(1), (offset + len + 7) / 8)
-                };
-                let mut bm = crate::buffer::BitmapBuilder::with_capacity(len);
-                for i in 0..len {
-                    bm.push(bitmap_get(sl, offset + i));
-                }
-                bm.finish().0
+                repack_bits(vp, offset, len)
             };
-            Ok(Column {
+            Column {
                 data_type: DataType::Bool,
                 len,
                 null_count,
@@ -689,39 +826,18 @@ unsafe fn import_column_ref(
                 offsets: None,
                 values: vals,
                 dictionary: None,
-            })
+            }
         }
-        DataType::Utf8 | DataType::Binary => {
-            if n_bufs < 3 {
-                return Err(format!("Utf8/Binary ArrowArray needs 3 buffers, got {n_bufs}"));
-            }
+        DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+            need_bufs(3, "variable-width")?;
             let (validity, null_count) =
-                slice_validity_with_offset(buf_ptr(0), offset, len, arr.null_count, owner);
-            let raw_offs = buf_ptr(1) as *const i32;
-            if raw_offs.is_null() {
-                return Err("null offsets buffer on Utf8/Binary ArrowArray".into());
-            }
-            let offs_slice = unsafe { std::slice::from_raw_parts(raw_offs.add(offset), len + 1) };
-            let base_byte = offs_slice[0] as usize;
-            let end_byte = offs_slice[len] as usize;
-            let data_len = end_byte.saturating_sub(base_byte);
-            let (offsets, values) = if offset == 0 && base_byte == 0 {
-                let obuf = unsafe {
-                    Buffer64::from_foreign(buf_ptr(1), (len + 1) * 4, owner.clone())
-                };
-                let vbuf = unsafe { Buffer64::from_foreign(buf_ptr(2), end_byte, owner.clone()) };
-                (obuf, vbuf)
+                slice_validity_with_offset(buf_ptr(0), offset, len, null_hint, owner)?;
+            let (offsets, values) = if matches!(data_type, DataType::Utf8 | DataType::Binary) {
+                unsafe { import_var_width::<i32>(buf_ptr(1), buf_ptr(2), offset, len, owner)? }
             } else {
-                let mut norm_offs = crate::buffer::Vec64::<i32>::with_capacity(len + 1);
-                for &o in offs_slice {
-                    norm_offs.push(o - base_byte as i32);
-                }
-                let vbuf = unsafe {
-                    Buffer64::from_foreign(buf_ptr(2).add(base_byte), data_len, owner.clone())
-                };
-                (norm_offs.into_buffer(), vbuf)
+                unsafe { import_var_width::<i64>(buf_ptr(1), buf_ptr(2), offset, len, owner)? }
             };
-            Ok(Column {
+            Column {
                 data_type: data_type.clone(),
                 len,
                 null_count,
@@ -729,50 +845,14 @@ unsafe fn import_column_ref(
                 offsets: Some(offsets),
                 values,
                 dictionary: None,
-            })
-        }
-        DataType::LargeUtf8 | DataType::LargeBinary => {
-            if n_bufs < 3 {
-                return Err(format!("LargeUtf8/Binary ArrowArray needs 3 buffers, got {n_bufs}"));
             }
-            let (validity, null_count) =
-                slice_validity_with_offset(buf_ptr(0), offset, len, arr.null_count, owner);
-            let raw_offs = buf_ptr(1) as *const i64;
-            let offs_slice = unsafe { std::slice::from_raw_parts(raw_offs.add(offset), len + 1) };
-            let base_byte = offs_slice[0] as usize;
-            let end_byte = offs_slice[len] as usize;
-            let data_len = end_byte.saturating_sub(base_byte);
-            let (offsets, values) = if offset == 0 && base_byte == 0 {
-                let obuf = unsafe {
-                    Buffer64::from_foreign(buf_ptr(1), (len + 1) * 8, owner.clone())
-                };
-                let vbuf = unsafe { Buffer64::from_foreign(buf_ptr(2), end_byte, owner.clone()) };
-                (obuf, vbuf)
-            } else {
-                let mut norm_offs = crate::buffer::Vec64::<i64>::with_capacity(len + 1);
-                for &o in offs_slice {
-                    norm_offs.push(o - base_byte as i64);
-                }
-                let vbuf = unsafe {
-                    Buffer64::from_foreign(buf_ptr(2).add(base_byte), data_len, owner.clone())
-                };
-                (norm_offs.into_buffer(), vbuf)
-            };
-            Ok(Column {
-                data_type: data_type.clone(),
-                len,
-                null_count,
-                validity,
-                offsets: Some(offsets),
-                values,
-                dictionary: None,
-            })
         }
         DataType::Dictionary {
             index_type,
             value_type,
             ..
         } => {
+            need_bufs(2, "Dictionary")?;
             if arr.dictionary.is_null() {
                 return Err("Dictionary ArrowArray has null dictionary pointer".into());
             }
@@ -780,16 +860,18 @@ unsafe fn import_column_ref(
                 .byte_width()
                 .ok_or_else(|| "invalid dictionary index_type".to_string())?;
             let (validity, null_count) =
-                slice_validity_with_offset(buf_ptr(0), offset, len, arr.null_count, owner);
+                slice_validity_with_offset(buf_ptr(0), offset, len, null_hint, owner)?;
+            let vp = values_ptr("Dictionary")?;
             let values = if len == 0 {
                 Buffer64::empty()
             } else {
-                unsafe {
-                    Buffer64::from_foreign(buf_ptr(1).add(offset * width), len * width, owner.clone())
-                }
+                unsafe { Buffer64::from_foreign(vp.add(offset * width), len * width, owner.clone()) }
             };
-            let dict_col = unsafe { import_column_ref(&*arr.dictionary, value_type, owner)? };
-            Ok(Column {
+            // The dictionary is a separate array: the parent slice does not apply to it.
+            let dict = unsafe { &*arr.dictionary };
+            let dict_len = usize::try_from(dict.length).map_err(|_| "negative dictionary length")?;
+            let dict_col = unsafe { import_column_ref(dict, value_type, owner, 0, dict_len)? };
+            Column {
                 data_type: data_type.clone(),
                 len,
                 null_count,
@@ -797,25 +879,22 @@ unsafe fn import_column_ref(
                 offsets: None,
                 values,
                 dictionary: Some(Box::new(dict_col)),
-            })
+            }
         }
         other => {
             let width = other
                 .byte_width()
                 .ok_or_else(|| format!("unsupported DataType in import_column: {other:?}"))?;
-            if n_bufs < 2 {
-                return Err(format!("primitive ArrowArray needs 2 buffers, got {n_bufs}"));
-            }
+            need_bufs(2, "primitive")?;
             let (validity, null_count) =
-                slice_validity_with_offset(buf_ptr(0), offset, len, arr.null_count, owner);
-            let values = if len == 0 {
+                slice_validity_with_offset(buf_ptr(0), offset, len, null_hint, owner)?;
+            let vp = values_ptr("primitive")?;
+            let values = if len == 0 || width == 0 {
                 Buffer64::empty()
             } else {
-                unsafe {
-                    Buffer64::from_foreign(buf_ptr(1).add(offset * width), len * width, owner.clone())
-                }
+                unsafe { Buffer64::from_foreign(vp.add(offset * width), len * width, owner.clone()) }
             };
-            Ok(Column {
+            Column {
                 data_type: other.clone(),
                 len,
                 null_count,
@@ -823,9 +902,11 @@ unsafe fn import_column_ref(
                 offsets: None,
                 values,
                 dictionary: None,
-            })
+            }
         }
-    }
+    };
+    col.validate()?;
+    Ok(col)
 }
 
 /// Take ownership of a C `ArrowArray` + `&ArrowSchema` and import as a zero-copy [`Column`].
@@ -836,9 +917,10 @@ unsafe fn import_column_ref(
 /// `array` and `schema` must be valid, unreleased Arrow C Data Interface structs describing a single column.
 pub unsafe fn import_column(array: ArrowArray, schema: &ArrowSchema) -> Result<Column, String> {
     let field = unsafe { import_field(schema)? };
+    let len = usize::try_from(array.length).map_err(|_| "negative ArrowArray.length")?;
     let keeper = Arc::new(ForeignArrayKeeper(array));
     let owner_dyn: Arc<dyn Send + Sync> = keeper.clone();
-    unsafe { import_column_ref(&keeper.0, &field.data_type, &owner_dyn) }
+    unsafe { import_column_ref(&keeper.0, &field.data_type, &owner_dyn, 0, len) }
 }
 
 /// Take ownership of a top-level Struct `ArrowArray` + `&ArrowSchema` and import as a zero-copy [`RecordBatch`].
@@ -865,7 +947,17 @@ pub unsafe fn import_record_batch_with_schema(
         return Err("cannot import released RecordBatch ArrowArray".into());
     }
     let num_rows = usize::try_from(array.length).map_err(|_| "negative RecordBatch length")?;
+    let struct_offset =
+        usize::try_from(array.offset).map_err(|_| "negative RecordBatch offset")?;
     let n_children = usize::try_from(array.n_children).map_err(|_| "negative n_children")?;
+    if array.null_count > 0 {
+        return Err("top-level struct ArrowArray with null rows cannot be a RecordBatch".into());
+    }
+    if n_children > 0 && array.children.is_null() {
+        return Err(format!(
+            "RecordBatch ArrowArray has {n_children} children but a null children pointer"
+        ));
+    }
     if n_children != rust_schema.fields.len() {
         return Err(format!(
             "RecordBatch n_children ({n_children}) != schema fields ({})",
@@ -886,7 +978,10 @@ pub unsafe fn import_record_batch_with_schema(
         if ch_ptr.is_null() {
             return Err(format!("null child ArrowArray at column {i}"));
         }
-        let col = unsafe { import_column_ref(&*ch_ptr, &field.data_type, &owner_dyn)? };
+        let col = unsafe {
+            import_column_ref(&*ch_ptr, &field.data_type, &owner_dyn, struct_offset, num_rows)
+        }
+        .map_err(|e| format!("column {i} (`{}`): {e}", field.name))?;
         columns.push(col);
     }
     Ok(RecordBatch {

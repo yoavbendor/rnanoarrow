@@ -92,14 +92,15 @@ impl DataType {
         }
     }
 
-    /// Fixed byte width of each physical value buffer slot (`None` for variable-width / bool / null).
+    /// Fixed byte width of each physical value buffer slot (`None` for variable-width / bool / null,
+    /// and for a negative `FixedSizeBinary` width).
     pub fn byte_width(&self) -> Option<usize> {
         match self {
             DataType::Int8 | DataType::UInt8 => Some(1),
             DataType::Int16 | DataType::UInt16 => Some(2),
             DataType::Int32 | DataType::UInt32 | DataType::Float32 => Some(4),
             DataType::Int64 | DataType::UInt64 | DataType::Float64 => Some(8),
-            DataType::FixedSizeBinary(w) => Some(*w as usize),
+            DataType::FixedSizeBinary(w) => usize::try_from(*w).ok(),
             DataType::Dictionary { index_type, .. } => index_type.byte_width(),
             _ => None,
         }
@@ -206,9 +207,11 @@ pub unsafe fn decode_c_metadata(ptr: *const std::ffi::c_char) -> Result<Vec<(Str
         }
         let vbytes = unsafe { std::slice::from_raw_parts(base.add(off), vlen as usize) };
         off += vlen as usize;
-        let k = String::from_utf8_lossy(kbytes).into_owned();
-        let v = String::from_utf8_lossy(vbytes).into_owned();
-        out.push((k, v));
+        let k = std::str::from_utf8(kbytes)
+            .map_err(|e| format!("invalid UTF-8 in metadata key: {e}"))?;
+        let v = std::str::from_utf8(vbytes)
+            .map_err(|e| format!("invalid UTF-8 in metadata value: {e}"))?;
+        out.push((k.to_string(), v.to_string()));
     }
     Ok(out)
 }
@@ -361,6 +364,298 @@ impl Column {
         }
     }
 
+    /// Check that the buffers are consistent with `data_type`, `len` and `null_count`.
+    ///
+    /// The fields of `Column` are public, so a hand-built column can describe buffers that are
+    /// too short, offsets that point past the data, or dictionary indices past the dictionary.
+    /// Safe Rust accessors only panic on those, but a C consumer would read out of bounds, so
+    /// every boundary that hands a column to C or receives one from outside calls this:
+    /// [`RecordBatch::try_new`], the IPC reader and writer, and the C Data export and import.
+    ///
+    /// The check is "full" in C nanoarrow terms: every offset and every non-null dictionary
+    /// index is visited (`O(len)`). UTF-8 validity of `Utf8` payloads is not checked.
+    pub fn validate(&self) -> Result<(), String> {
+        let len = self.len;
+        if self.null_count > len {
+            return Err(format!("null_count {} exceeds length {len}", self.null_count));
+        }
+        if matches!(self.data_type, DataType::Null) {
+            if self.null_count != len {
+                return Err("Null column must have null_count == length".into());
+            }
+            return Ok(());
+        }
+        let bitmap_bytes = len.div_ceil(8);
+        match &self.validity {
+            Some(v) => {
+                if v.len() < bitmap_bytes {
+                    return Err(format!(
+                        "validity bitmap has {} bytes, need {bitmap_bytes} for {len} rows",
+                        v.len()
+                    ));
+                }
+            }
+            None if self.null_count > 0 => {
+                return Err(format!(
+                    "null_count is {} but there is no validity bitmap",
+                    self.null_count
+                ));
+            }
+            None => {}
+        }
+        if self.dictionary.is_some() && !matches!(self.data_type, DataType::Dictionary { .. }) {
+            return Err("dictionary attached to a non-dictionary column".into());
+        }
+        if self.offsets.is_some()
+            && !matches!(
+                self.data_type,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+            )
+        {
+            return Err(format!("offsets buffer attached to {:?} column", self.data_type));
+        }
+        match &self.data_type {
+            DataType::Null => unreachable!(),
+            DataType::Bool => {
+                if self.values.len() < bitmap_bytes {
+                    return Err(format!(
+                        "Bool values bitmap has {} bytes, need {bitmap_bytes}",
+                        self.values.len()
+                    ));
+                }
+            }
+            DataType::Utf8 | DataType::Binary => {
+                self.validate_offsets::<i32>(4)?;
+            }
+            DataType::LargeUtf8 | DataType::LargeBinary => {
+                self.validate_offsets::<i64>(8)?;
+            }
+            DataType::FixedSizeBinary(w) => {
+                let w = usize::try_from(*w)
+                    .map_err(|_| format!("negative FixedSizeBinary width {w}"))?;
+                self.validate_fixed(w, 1)?;
+            }
+            DataType::Dictionary {
+                index_type,
+                value_type,
+                ..
+            } => {
+                let width = match index_type.as_ref() {
+                    DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64 => index_type.byte_width().unwrap(),
+                    other => return Err(format!("dictionary index type {other:?} is not an integer")),
+                };
+                self.validate_fixed(width, width)?;
+                let dict = self
+                    .dictionary
+                    .as_ref()
+                    .ok_or("Dictionary column has no dictionary values")?;
+                if dict.data_type != **value_type {
+                    return Err(format!(
+                        "dictionary values are {:?}, data type says {:?}",
+                        dict.data_type, value_type
+                    ));
+                }
+                dict.validate().map_err(|e| format!("dictionary values: {e}"))?;
+                let dlen = dict.len as u64;
+                for row in 0..len {
+                    if !self.is_valid(row) {
+                        continue;
+                    }
+                    let ok = match self.index_at(index_type, row) {
+                        Some(i) => i >= 0 && (i as u64) < dlen,
+                        None => false,
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "dictionary index at row {row} is outside the {dlen}-entry dictionary"
+                        ));
+                    }
+                }
+            }
+            other => {
+                let width = other.byte_width().expect("primitive types have a width");
+                self.validate_fixed(width, width)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_fixed(&self, width: usize, align: usize) -> Result<(), String> {
+        let need = self
+            .len
+            .checked_mul(width)
+            .ok_or("fixed-width buffer size overflows usize")?;
+        if self.values.len() < need {
+            return Err(format!(
+                "values buffer has {} bytes, need {need} for {} x {width}-byte values",
+                self.values.len(),
+                self.len
+            ));
+        }
+        if need > 0 && (self.values.as_ptr() as usize) % align != 0 {
+            return Err(format!("values buffer is not {align}-byte aligned"));
+        }
+        Ok(())
+    }
+
+    fn validate_offsets<O>(&self, width: usize) -> Result<(), String>
+    where
+        O: ArrowPrimitive + Into<i64>,
+    {
+        let offs = self
+            .offsets
+            .as_ref()
+            .ok_or("variable-width column has no offsets buffer")?;
+        if self.len == 0 && offs.is_empty() {
+            return Ok(());
+        }
+        let need = (self.len + 1)
+            .checked_mul(width)
+            .ok_or("offsets buffer size overflows usize")?;
+        if offs.len() < need {
+            return Err(format!(
+                "offsets buffer has {} bytes, need {need} for {} rows",
+                offs.len(),
+                self.len
+            ));
+        }
+        if (offs.as_ptr() as usize) % width != 0 {
+            return Err(format!("offsets buffer is not {width}-byte aligned"));
+        }
+        let exact = offs.slice_bytes(0, need);
+        let o = exact.as_typed::<O>();
+        let mut prev: i64 = o[0].into();
+        if prev < 0 {
+            return Err(format!("first offset {prev} is negative"));
+        }
+        for (i, x) in o.iter().enumerate().skip(1) {
+            let x: i64 = (*x).into();
+            if x < prev {
+                return Err(format!("offsets decrease at row {}: {prev} -> {x}", i - 1));
+            }
+            prev = x;
+        }
+        if prev as u64 > self.values.len() as u64 {
+            return Err(format!(
+                "last offset {prev} is past the end of the {}-byte data buffer",
+                self.values.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Dictionary index at `row` as `i64` (`None` if it does not fit, i.e. a `u64` above `i64::MAX`).
+    /// Reads the bytes directly, so it works on any buffer of at least `(row + 1) * width` bytes.
+    fn index_at(&self, index_type: &DataType, row: usize) -> Option<i64> {
+        let w = index_type.byte_width()?;
+        let b = self.values.as_bytes().get(row * w..(row + 1) * w)?;
+        let mut le = [0u8; 8];
+        le[..w].copy_from_slice(b);
+        let signed = matches!(
+            index_type,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        );
+        let raw = u64::from_le_bytes(le);
+        Some(if signed {
+            let shift = 64 - 8 * w as u32;
+            ((raw << shift) as i64) >> shift
+        } else {
+            i64::try_from(raw).ok()?
+        })
+    }
+
+    /// Shrink fixed-width values and offsets buffers to exactly what `len` rows use (zero copy),
+    /// so typed views have exactly `len` (or `len + 1`) elements. Call after [`Column::validate`].
+    pub(crate) fn trim_to_len(&mut self) {
+        let len = self.len;
+        let fixed = match &self.data_type {
+            DataType::Null | DataType::Bool => None,
+            DataType::Utf8 | DataType::Binary => {
+                if let Some(o) = &self.offsets {
+                    if !o.is_empty() {
+                        self.offsets = Some(o.slice_bytes(0, (len + 1) * 4));
+                    }
+                }
+                None
+            }
+            DataType::LargeUtf8 | DataType::LargeBinary => {
+                if let Some(o) = &self.offsets {
+                    if !o.is_empty() {
+                        self.offsets = Some(o.slice_bytes(0, (len + 1) * 8));
+                    }
+                }
+                None
+            }
+            other => other.byte_width(),
+        };
+        if let Some(w) = fixed {
+            self.values = self.values.slice_bytes(0, len * w);
+        }
+        if let Some(d) = self.dictionary.as_mut() {
+            d.trim_to_len();
+        }
+    }
+
+    /// True when both columns hold the same bytes for the same logical layout.
+    ///
+    /// Used by the IPC writer to decide whether a dictionary changed. A `false` for columns that
+    /// differ only in padding or in the payload of null slots just costs a redundant
+    /// replacement dictionary, never a wrong decode.
+    pub fn same_content(&self, other: &Column) -> bool {
+        if self.data_type != other.data_type
+            || self.len != other.len
+            || self.null_count != other.null_count
+        {
+            return false;
+        }
+        let bits_eq = |a: &[u8], b: &[u8], n: usize| (0..n).all(|i| bitmap_get(a, i) == bitmap_get(b, i));
+        match (&self.validity, &other.validity) {
+            (Some(a), Some(b)) => {
+                if !bits_eq(a, b, self.len) {
+                    return false;
+                }
+            }
+            (None, None) => {}
+            _ => return self.null_count == 0 && other.null_count == 0 && self.same_values(other),
+        }
+        self.same_values(other)
+    }
+
+    fn same_values(&self, other: &Column) -> bool {
+        let same_buf = |a: &Buffer64, b: &Buffer64| {
+            (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a.as_bytes() == b.as_bytes()
+        };
+        match &self.data_type {
+            DataType::Null => true,
+            DataType::Bool => (0..self.len).all(|i| {
+                bitmap_get(self.values.as_bytes(), i) == bitmap_get(other.values.as_bytes(), i)
+            }),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
+                match (&self.offsets, &other.offsets) {
+                    (Some(a), Some(b)) => same_buf(a, b) && same_buf(&self.values, &other.values),
+                    (None, None) => same_buf(&self.values, &other.values),
+                    _ => false,
+                }
+            }
+            DataType::Dictionary { .. } => {
+                same_buf(&self.values, &other.values)
+                    && match (&self.dictionary, &other.dictionary) {
+                        (Some(a), Some(b)) => a.same_content(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            _ => same_buf(&self.values, &other.values),
+        }
+    }
+
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
         assert!(row < self.len);
@@ -500,20 +795,33 @@ pub struct RecordBatch {
 }
 
 impl RecordBatch {
+    /// Build a batch, checking column count, lengths, types and every column's buffers
+    /// (see [`Column::validate`]).
     pub fn try_new(schema: Schema, columns: Vec<Column>) -> Result<Self, String> {
-        if schema.fields.len() != columns.len() {
+        let num_rows = columns.first().map(|c| c.len).unwrap_or(0);
+        let batch = Self {
+            schema,
+            num_rows,
+            columns,
+        };
+        batch.validate()?;
+        Ok(batch)
+    }
+
+    /// Re-run the checks of [`RecordBatch::try_new`] (for batches built with a struct literal).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema.fields.len() != self.columns.len() {
             return Err(format!(
                 "schema has {} fields, got {} columns",
-                schema.fields.len(),
-                columns.len()
+                self.schema.fields.len(),
+                self.columns.len()
             ));
         }
-        let num_rows = columns.first().map(|c| c.len).unwrap_or(0);
-        for (i, (field, col)) in schema.fields.iter().zip(columns.iter()).enumerate() {
-            if col.len != num_rows {
+        for (i, (field, col)) in self.schema.fields.iter().zip(self.columns.iter()).enumerate() {
+            if col.len != self.num_rows {
                 return Err(format!(
-                    "column {i} (`{}`) has length {}, expected {num_rows}",
-                    field.name, col.len
+                    "column {i} (`{}`) has length {}, expected {}",
+                    field.name, col.len, self.num_rows
                 ));
             }
             if field.data_type != col.data_type {
@@ -522,12 +830,10 @@ impl RecordBatch {
                     field.name, field.data_type, col.data_type
                 ));
             }
+            col.validate()
+                .map_err(|e| format!("column {i} (`{}`): {e}", field.name))?;
         }
-        Ok(Self {
-            schema,
-            num_rows,
-            columns,
-        })
+        Ok(())
     }
 
     pub fn column_by_name(&self, name: &str) -> Option<&Column> {

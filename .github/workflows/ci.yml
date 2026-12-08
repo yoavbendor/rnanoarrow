@@ -8,3 +8,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo test --features c_nanoarrow_tests
+  msrv:
+    # Must match `rust-version` in Cargo.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.75
+      - run: cargo test --locked
+      - run: cargo test --locked --features c_nanoarrow_tests

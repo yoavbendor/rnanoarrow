@@ -5,6 +5,12 @@
 //! Tiny, zero-dependency, 100% stable-Rust implementation of the Apache Arrow physical memory
 //! layout, C Data & Stream Interface (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`), and
 //! zero-copy Arrow IPC Stream reader/writer (`.arrows`), modeled on Apache C `nanoarrow`.
+//!
+//! Little-endian hosts only: buffers are written to IPC as raw native bytes and the reader
+//! rejects big-endian streams, so a big-endian build is refused at compile time.
+
+#[cfg(target_endian = "big")]
+compile_error!("rnanoarrow supports little-endian targets only");
 
 pub mod buffer;
 pub mod ffi;

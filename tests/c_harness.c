@@ -6,7 +6,6 @@
 //   4. C nanoarrow_ipc encodes any ArrowArrayStream into IPC bytes for rnanoarrow to decode
 
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,68 +20,67 @@
 //   col 4: flag       (bool,   non-null): [true, false, true, true]
 //   col 5: label      (utf8,   nullable): ["alpha", "beta", NULL, "delta_long"]
 //   col 6: cat        (dict<uint16, utf8>): indices [0, 1, 0, 2] -> ["Sync", "Follow_Up", "Pdelay_Req"]
-#define NANOARROW_RETURN_NOT_OK_DBG(x) do { int _r = (x); if (_r != NANOARROW_OK) return __LINE__; } while (0)
 int cna_make_sample_batch(struct ArrowArray* out_array, struct ArrowSchema* out_schema) {
   ArrowSchemaInit(out_schema);
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetTypeStruct(out_schema, 7));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetTypeStruct(out_schema, 7));
 
   // Schema metadata
   struct ArrowBuffer meta_buf;
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowMetadataBuilderInit(&meta_buf, NULL));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowMetadataBuilderAppend(
+  NANOARROW_RETURN_NOT_OK(ArrowMetadataBuilderInit(&meta_buf, NULL));
+  NANOARROW_RETURN_NOT_OK(ArrowMetadataBuilderAppend(
       &meta_buf, ArrowCharView("producer"), ArrowCharView("c-nanoarrow")));
   int rc = ArrowSchemaSetMetadata(out_schema, (const char*)meta_buf.data);
   ArrowBufferReset(&meta_buf);
   if (rc != NANOARROW_OK) return rc;
 
   // Field 0: t_ns (uint64, non-null)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[0], NANOARROW_TYPE_UINT64));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[0], "t_ns"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[0], NANOARROW_TYPE_UINT64));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[0], "t_ns"));
   out_schema->children[0]->flags = 0;
 
   // Field 1: code (uint16, non-null)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[1], NANOARROW_TYPE_UINT16));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[1], "code"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[1], NANOARROW_TYPE_UINT16));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[1], "code"));
   out_schema->children[1]->flags = 0;
 
   // Field 2: kind (uint8, non-null)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[2], NANOARROW_TYPE_UINT8));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[2], "kind"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[2], NANOARROW_TYPE_UINT8));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[2], "kind"));
   out_schema->children[2]->flags = 0;
 
   // Field 3: val (double, nullable)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[3], NANOARROW_TYPE_DOUBLE));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[3], "val"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[3], NANOARROW_TYPE_DOUBLE));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[3], "val"));
   out_schema->children[3]->flags = ARROW_FLAG_NULLABLE;
 
   // Field 4: flag (bool, non-null)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[4], NANOARROW_TYPE_BOOL));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[4], "flag"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[4], NANOARROW_TYPE_BOOL));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[4], "flag"));
   out_schema->children[4]->flags = 0;
 
   // Field 5: label (utf8, nullable)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[5], NANOARROW_TYPE_STRING));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[5], "label"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[5], NANOARROW_TYPE_STRING));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[5], "label"));
   out_schema->children[5]->flags = ARROW_FLAG_NULLABLE;
 
   // Field 6: cat (dictionary<uint16, utf8>)
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetType(out_schema->children[6], NANOARROW_TYPE_UINT16));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaSetName(out_schema->children[6], "cat"));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(out_schema->children[6], NANOARROW_TYPE_UINT16));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaSetName(out_schema->children[6], "cat"));
   out_schema->children[6]->flags = 0;
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowSchemaAllocateDictionary(out_schema->children[6]));
+  NANOARROW_RETURN_NOT_OK(ArrowSchemaAllocateDictionary(out_schema->children[6]));
   ArrowSchemaInit(out_schema->children[6]->dictionary);
-  NANOARROW_RETURN_NOT_OK_DBG(
+  NANOARROW_RETURN_NOT_OK(
       ArrowSchemaSetType(out_schema->children[6]->dictionary, NANOARROW_TYPE_STRING));
 
   // Build arrays (ArrowArrayStartAppending recurses into children and dictionary)
-  { struct ArrowError e; int r = ArrowArrayInitFromSchema(out_array, out_schema, &e); if (r) { fprintf(stderr, "INIT: %s root=%d\n", e.message, out_schema->release==NULL); for (int i=0;i<7;i++) fprintf(stderr,"c%d rel=%d dict=%p\n", i, out_schema->children[i]->release==NULL, (void*)out_schema->children[i]->dictionary); if (out_schema->children[6]->dictionary) fprintf(stderr,"dictrel=%d\n", out_schema->children[6]->dictionary->release==NULL); return __LINE__; } }
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayStartAppending(out_array));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayInitFromSchema(out_array, out_schema, NULL));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayStartAppending(out_array));
 
   // Populate dictionary values: ["Sync", "Follow_Up", "Pdelay_Req"]
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendString(out_array->children[6]->dictionary, ArrowCharView("Sync")));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendString(out_array->children[6]->dictionary, ArrowCharView("Follow_Up")));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendString(out_array->children[6]->dictionary, ArrowCharView("Pdelay_Req")));
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayFinishBuildingDefault(out_array->children[6]->dictionary, NULL));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayAppendString(out_array->children[6]->dictionary, ArrowCharView("Sync")));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayAppendString(out_array->children[6]->dictionary, ArrowCharView("Follow_Up")));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayAppendString(out_array->children[6]->dictionary, ArrowCharView("Pdelay_Req")));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayFinishBuildingDefault(out_array->children[6]->dictionary, NULL));
 
   const uint64_t ts_vals[4] = {100, 250, 500, 1000};
   const uint16_t code_vals[4] = {7, 42, 7, 999};
@@ -91,27 +89,27 @@ int cna_make_sample_batch(struct ArrowArray* out_array, struct ArrowSchema* out_
   const uint16_t cat_idx[4] = {0, 1, 0, 2};
 
   for (int i = 0; i < 4; i++) {
-    NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendUInt(out_array->children[0], ts_vals[i]));
-    NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendUInt(out_array->children[1], code_vals[i]));
-    NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendUInt(out_array->children[2], kind_vals[i]));
+    NANOARROW_RETURN_NOT_OK(ArrowArrayAppendUInt(out_array->children[0], ts_vals[i]));
+    NANOARROW_RETURN_NOT_OK(ArrowArrayAppendUInt(out_array->children[1], code_vals[i]));
+    NANOARROW_RETURN_NOT_OK(ArrowArrayAppendUInt(out_array->children[2], kind_vals[i]));
     if (i == 1) {
-      NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendNull(out_array->children[3], 1));
+      NANOARROW_RETURN_NOT_OK(ArrowArrayAppendNull(out_array->children[3], 1));
     } else {
       double dv = (i == 0) ? 1.25 : (i == 2 ? -3.5 : 0.0);
-      NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendDouble(out_array->children[3], dv));
+      NANOARROW_RETURN_NOT_OK(ArrowArrayAppendDouble(out_array->children[3], dv));
     }
-    NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendInt(out_array->children[4], flag_vals[i]));
+    NANOARROW_RETURN_NOT_OK(ArrowArrayAppendInt(out_array->children[4], flag_vals[i]));
     if (i == 2) {
-      NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendNull(out_array->children[5], 1));
+      NANOARROW_RETURN_NOT_OK(ArrowArrayAppendNull(out_array->children[5], 1));
     } else {
       const char* sv = (i == 0) ? "alpha" : (i == 1 ? "beta" : "delta_long");
-      NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendString(out_array->children[5], ArrowCharView(sv)));
+      NANOARROW_RETURN_NOT_OK(ArrowArrayAppendString(out_array->children[5], ArrowCharView(sv)));
     }
-    NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayAppendUInt(out_array->children[6], cat_idx[i]));
-    NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayFinishElement(out_array));
+    NANOARROW_RETURN_NOT_OK(ArrowArrayAppendUInt(out_array->children[6], cat_idx[i]));
+    NANOARROW_RETURN_NOT_OK(ArrowArrayFinishElement(out_array));
   }
 
-  NANOARROW_RETURN_NOT_OK_DBG(ArrowArrayFinishBuildingDefault(out_array, NULL));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayFinishBuildingDefault(out_array, NULL));
   return NANOARROW_OK;
 }
 
@@ -174,6 +172,18 @@ int cna_validate_and_check_sample_batch(const struct ArrowArray* array,
     }
   }
 
+  ArrowArrayViewReset(&view);
+  return rc;
+}
+
+// Run C nanoarrow FULL validation on any (ArrowArray, ArrowSchema); does not check values.
+int cna_validate_full(const struct ArrowArray* array, const struct ArrowSchema* schema) {
+  struct ArrowArrayView view;
+  NANOARROW_RETURN_NOT_OK(ArrowArrayViewInitFromSchema(&view, schema, NULL));
+  int rc = ArrowArrayViewSetArray(&view, array, NULL);
+  if (rc == NANOARROW_OK) {
+    rc = ArrowArrayViewValidate(&view, NANOARROW_VALIDATION_LEVEL_FULL, NULL);
+  }
   ArrowArrayViewReset(&view);
   return rc;
 }
