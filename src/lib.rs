@@ -13,10 +13,12 @@
 compile_error!("rnanoarrow supports little-endian targets only");
 
 pub mod buffer;
+pub mod chunked;
 pub mod ffi;
 pub mod ipc;
 pub mod schema;
 
+pub use chunked::{spawn_sink, BatchSink, ChunkedTable, ChunkedWriter, ThreadSink};
 pub use buffer::{bitmap_get, ArrowPrimitive, BitmapBuilder, Buffer64, Vec64, ARROW_ALIGNMENT};
 pub use ffi::{
     export_array_stream, export_column, export_field, export_record_batch, export_schema,
