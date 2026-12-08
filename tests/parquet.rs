@@ -1,14 +1,17 @@
 // Licensed under the Apache License, Version 2.0.
 #![cfg(feature = "parquet")]
 
-//! Parquet output: written here, read back by pyarrow (`tests/check_parquet.py`).
+//! Parquet output: written here, read back by pyarrow (`tests/check_parquet.py`). Parquet input:
+//! read back through the bundled parquet2nanoarrow reader, from our own writer and from pyarrow.
 //! Set `RNANOARROW_PYTHON` to a Python with pyarrow to run the read-back; without it the
 //! files are still written (exercising the C++ writer) and only the read-back is skipped.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use rnanoarrow::parquet::{Codec, Encoding, ParquetOptions, ParquetWriter};
+use rnanoarrow::parquet::{
+    read_parquet, Codec, Encoding, ParquetOptions, ParquetReader, ParquetWriter,
+};
 use rnanoarrow::{Buffer64, Column, DataType, Field, RecordBatch, Schema, Vec64};
 
 fn dict(indices: &[Option<u16>], values: &[&str]) -> Column {
@@ -255,4 +258,204 @@ assert t == {"t_ns": [0, 10, 20, 30, 40], "kind": ["Sync", "Drop", "Sync", "Drop
         );
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// Value of row `row` as text (`None` for a null). Floats use Debug, which round-trips exactly.
+fn cell(c: &Column, row: usize) -> Option<String> {
+    if !c.is_valid(row) {
+        return None;
+    }
+    Some(match &c.data_type {
+        DataType::Bool => c.bool_at(row).unwrap().to_string(),
+        DataType::UInt8 => c.values_typed::<u8>()[row].to_string(),
+        DataType::UInt64 => c.values_typed::<u64>()[row].to_string(),
+        DataType::Int64 => c.values_typed::<i64>()[row].to_string(),
+        DataType::Float64 => format!("{:?}", c.values_typed::<f64>()[row]),
+        DataType::Utf8 | DataType::Dictionary { .. } => c.str_at(row).unwrap().to_string(),
+        other => panic!("cell: unhandled type {other:?}"),
+    })
+}
+
+fn assert_same_values(want: &RecordBatch, got: &RecordBatch) {
+    let names = |s: &Schema| s.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&want.schema), names(&got.schema));
+    assert_eq!(want.num_rows, got.num_rows);
+    for (ci, (w, g)) in want.columns.iter().zip(&got.columns).enumerate() {
+        for row in 0..want.num_rows {
+            assert_eq!(
+                cell(w, row),
+                cell(g, row),
+                "column {ci} ({}) row {row}",
+                want.schema.fields[ci].name
+            );
+        }
+    }
+}
+
+#[test]
+fn writer_then_reader_round_trips() {
+    let combos = [
+        ParquetOptions::default(),
+        ParquetOptions {
+            codec: Codec::Uncompressed,
+            encoding: Encoding::Plain,
+        },
+        ParquetOptions {
+            codec: Codec::Zstd,
+            encoding: Encoding::Delta,
+        },
+        ParquetOptions {
+            codec: Codec::Zstd,
+            encoding: Encoding::ByteStreamSplit,
+        },
+    ];
+    for (i, opts) in combos.into_iter().enumerate() {
+        let path = out_path(&format!("roundtrip_{i}.parquet"));
+        let mut w = ParquetWriter::create(&path, &schema(), opts).unwrap();
+        for b in 0..3 {
+            w.write_batch(&batch(b)).unwrap();
+        }
+        w.close().unwrap();
+
+        let (read_schema, read) = read_parquet(&path, None).unwrap();
+        assert_eq!(read.len(), 3, "one batch per row group");
+        assert_eq!(read_schema.fields.len(), schema().fields.len());
+        for (b, got) in read.iter().enumerate() {
+            assert_same_values(&batch(b as u64), got);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn reader_reads_a_pyarrow_file() {
+    let Ok(py) = std::env::var("RNANOARROW_PYTHON") else {
+        eprintln!("RNANOARROW_PYTHON not set: skipping pyarrow-written input");
+        return;
+    };
+    // Two files with the same table, 2 rows per row group: pyarrow's default (snappy) and zstd.
+    let code = r#"
+import sys, pyarrow as pa, pyarrow.parquet as pq
+t = pa.table({
+    "i": pa.array([1, 2, None, 4], pa.int64()),
+    "f": pa.array([0.5, None, 2.25, -1.0], pa.float64()),
+    "s": pa.array(["a", None, "ccc", "d"], pa.string()),
+    "b": pa.array([True, False, None, True], pa.bool_()),
+})
+kw = {} if sys.argv[2] == "default" else {"compression": sys.argv[2]}
+pq.write_table(t, sys.argv[1], row_group_size=2, **kw)
+"#;
+    for mode in ["default", "zstd"] {
+        let path = out_path(&format!("pyarrow_{mode}.parquet"));
+        let out = Command::new(&py)
+            .arg("-c")
+            .arg(code)
+            .arg(&path)
+            .arg(mode)
+            .output()
+            .expect("run python");
+        assert!(
+            out.status.success(),
+            "pyarrow write failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (schema, batches) = read_parquet(&path, None).unwrap();
+        let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["i", "f", "s", "b"]);
+        assert_eq!(batches.len(), 2, "{mode}: one batch per row group");
+        let rows = |col: usize| -> Vec<Option<String>> {
+            batches
+                .iter()
+                .flat_map(|b| (0..b.num_rows).map(move |r| cell(&b.columns[col], r)))
+                .collect()
+        };
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(rows(0), vec![s("1"), s("2"), None, s("4")], "{mode}");
+        assert_eq!(
+            rows(1),
+            vec![s("0.5"), None, s("2.25"), s("-1.0")],
+            "{mode}"
+        );
+        assert_eq!(rows(2), vec![s("a"), None, s("ccc"), s("d")], "{mode}");
+        assert_eq!(
+            rows(3),
+            vec![s("true"), s("false"), None, s("true")],
+            "{mode}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn column_projection() {
+    let path = out_path("projection.parquet");
+    let mut w = ParquetWriter::create(&path, &schema(), ParquetOptions::default()).unwrap();
+    for b in 0..2 {
+        w.write_batch(&batch(b)).unwrap();
+    }
+    w.close().unwrap();
+
+    let (sch, batches) = read_parquet(&path, Some(&["v", "t_ns"])).unwrap();
+    let names: Vec<&str> = sch.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["v", "t_ns"]);
+    assert_eq!(batches.len(), 2);
+    for (b, got) in batches.iter().enumerate() {
+        assert_eq!(got.columns.len(), 2);
+        let full = batch(b as u64);
+        assert_eq!(got.columns[0].len, full.num_rows);
+        for row in 0..full.num_rows {
+            assert_eq!(cell(&got.columns[0], row), cell(&full.columns[1], row));
+            assert_eq!(cell(&got.columns[1], row), cell(&full.columns[0], row));
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn missing_file_is_not_found() {
+    let err = match ParquetReader::open("/nonexistent-dir/missing.parquet", None) {
+        Ok(_) => panic!("opened a missing file"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn garbage_file_is_an_error() {
+    // 100 bytes from a fixed xorshift stream: deterministic, and not a Parquet file.
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let bytes: Vec<u8> = (0..100)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let path = out_path("garbage.parquet");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(ParquetReader::open(&path, None).is_err());
+    assert!(read_parquet(&path, None).is_err());
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn batches_outlive_the_reader() {
+    let path = out_path("outlive.parquet");
+    let mut w = ParquetWriter::create(&path, &schema(), ParquetOptions::default()).unwrap();
+    for b in 0..2 {
+        w.write_batch(&batch(b)).unwrap();
+    }
+    w.close().unwrap();
+
+    let (_, batches) = {
+        let reader = ParquetReader::open(&path, None).unwrap();
+        let schema = reader.schema().clone();
+        (schema, reader.collect::<std::io::Result<Vec<_>>>().unwrap())
+    };
+    std::fs::remove_file(&path).unwrap();
+    for (b, got) in batches.iter().enumerate() {
+        assert_same_values(&batch(b as u64), got);
+    }
 }
