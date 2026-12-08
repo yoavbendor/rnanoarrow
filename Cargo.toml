@@ -1,0 +1,23 @@
+[package]
+name = "rnanoarrow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+description = "Tiny zero-dependency stable-Rust Apache Arrow library (64-byte aligned buffers, C Data/Stream ABI, and zero-copy IPC), modeled on Apache C nanoarrow."
+repository = "https://github.com/yoavbendor/rnanoarrow"
+keywords = ["arrow", "nanoarrow", "columnar", "ffi", "ipc"]
+categories = ["data-structures", "external-ffi-bindings", "encoding"]
+
+[dependencies]
+# Zero runtime dependencies.
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[features]
+default = []
+# Test-only feature that compiles the bundled Apache C nanoarrow + nanoarrow_ipc
+# oracle so `cargo test --features c_nanoarrow_tests` runs bidirectional
+# C nanoarrow <-> rnanoarrow <-> C nanoarrow tests.
+c_nanoarrow_tests = ["dep:cc"]

@@ -1,0 +1,3 @@
+tests/vendor contains Apache nanoarrow (nanoarrow.c, nanoarrow_ipc.c, nanoarrow/*.h) and
+flatcc headers, bundled test-only as an interoperability oracle. Apache-2.0 / flatcc licenses
+apply to those files; see https://github.com/apache/arrow-nanoarrow.

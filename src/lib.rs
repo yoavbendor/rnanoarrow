@@ -1,0 +1,22 @@
+// Licensed under the Apache License, Version 2.0.
+
+//! # `rnanoarrow`
+//!
+//! Tiny, zero-dependency, 100% stable-Rust implementation of the Apache Arrow physical memory
+//! layout, C Data & Stream Interface (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`), and
+//! zero-copy Arrow IPC Stream reader/writer (`.arrows`), modeled on Apache C `nanoarrow`.
+
+pub mod buffer;
+pub mod ffi;
+pub mod ipc;
+pub mod schema;
+
+pub use buffer::{bitmap_get, ArrowPrimitive, BitmapBuilder, Buffer64, Vec64, ARROW_ALIGNMENT};
+pub use ffi::{
+    export_array_stream, export_column, export_field, export_record_batch, export_schema,
+    import_array_stream, import_column, import_field, import_record_batch,
+    import_record_batch_with_schema, import_schema, ArrowArray, ArrowArrayStream, ArrowSchema,
+    ARROW_FLAG_DICTIONARY_ORDERED, ARROW_FLAG_MAP_KEYS_SORTED, ARROW_FLAG_NULLABLE,
+};
+pub use ipc::{read_ipc_stream, read_ipc_stream_zero_copy, write_ipc_stream, IpcStreamWriter};
+pub use schema::{Column, DataType, Field, RecordBatch, Schema, Utf8Builder};
