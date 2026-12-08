@@ -1001,9 +1001,9 @@ pub unsafe fn import_array_stream(
     let get_schema = stream
         .get_schema
         .ok_or_else(|| "ArrowArrayStream has null get_schema".to_string())?;
-    let get_next = stream
-        .get_next
-        .ok_or_else(|| "ArrowArrayStream has null get_next".to_string())?;
+    if stream.get_next.is_none() {
+        return Err("ArrowArrayStream has null get_next".into());
+    }
 
     let mut raw_schema = ArrowSchema::empty();
     let rc = unsafe { get_schema(&mut stream, &mut raw_schema) };
@@ -1013,22 +1013,36 @@ pub unsafe fn import_array_stream(
     let schema = unsafe { import_schema(&raw_schema)? };
 
     let mut batches = Vec::new();
-    loop {
-        let mut raw_arr = ArrowArray::empty();
-        let rc = unsafe { get_next(&mut stream, &mut raw_arr) };
-        if rc != 0 {
-            return Err(stream_err_msg(&mut stream, rc, "get_next"));
-        }
-        if raw_arr.is_released() {
-            break;
-        }
-        let batch = unsafe { import_record_batch_with_schema(raw_arr, schema.clone())? };
+    while let Some(batch) = unsafe { stream_next_batch(&mut stream, &schema)? } {
         batches.push(batch);
     }
     Ok((schema, batches))
 }
 
-fn stream_err_msg(stream: &mut ArrowArrayStream, rc: c_int, op: &str) -> String {
+/// Pull the next batch of a stream whose schema is `schema`; `Ok(None)` at end of stream.
+///
+/// # Safety
+/// `stream` must be a valid, unreleased `ArrowArrayStream` that yields batches of `schema`.
+pub(crate) unsafe fn stream_next_batch(
+    stream: &mut ArrowArrayStream,
+    schema: &Schema,
+) -> Result<Option<RecordBatch>, String> {
+    let get_next = stream
+        .get_next
+        .ok_or_else(|| "ArrowArrayStream has null get_next".to_string())?;
+    let mut raw_arr = ArrowArray::empty();
+    let rc = unsafe { get_next(stream, &mut raw_arr) };
+    if rc != 0 {
+        return Err(stream_err_msg(stream, rc, "get_next"));
+    }
+    if raw_arr.is_released() {
+        return Ok(None);
+    }
+    unsafe { import_record_batch_with_schema(raw_arr, schema.clone()) }.map(Some)
+}
+
+/// Error text from a stream's `get_last_error`, with the call's return code.
+pub(crate) fn stream_err_msg(stream: &mut ArrowArrayStream, rc: c_int, op: &str) -> String {
     if let Some(get_err) = stream.get_last_error {
         let p = unsafe { get_err(stream) };
         if !p.is_null() {

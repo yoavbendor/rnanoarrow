@@ -22,6 +22,6 @@ default = []
 # oracle so `cargo test --features c_nanoarrow_tests` runs bidirectional
 # C nanoarrow <-> rnanoarrow <-> C nanoarrow tests.
 c_nanoarrow_tests = ["dep:cc"]
-# Chunked Parquet output (`rnanoarrow::parquet`) through the bundled nanoarrow2parquet C++ writer.
-# Needs a C++23 compiler (GCC 13+ / Clang 16+); the default build stays pure Rust.
+# Parquet read (parquet2nanoarrow) and chunked write (nanoarrow2parquet) through bundled C++23 code
+# (`rnanoarrow::parquet`). Needs a C++23 compiler (GCC 13+ / Clang 16+); the default build stays pure Rust.
 parquet = ["dep:cc", "dep:zstd-sys"]

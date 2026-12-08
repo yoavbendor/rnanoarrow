@@ -253,15 +253,43 @@ NANOM_HD constexpr void for_each_field(V&& v) {
 // macro — are included at the END of this header, outside namespace nanom; see there.)
 
 // ---------------------------------------------------------------------------
-// 18. wire traits & compile-time layout
+// 18. wire traits, user-defined wire_codec<T>, & compile-time layout
 // ---------------------------------------------------------------------------
+
+/// Public customization point for user-defined wire field types (fixed-point,
+/// float16/bfloat16, scaled integers, validated enums, custom bit encodings).
+///
+/// Specialize `nanom::wire_codec<MyType>` with:
+///   using wire_type = ...;  // any built-in wire type (be<u16>, le<i16>, ubits<12>, ...)
+///   static constexpr MyType decode(WireDecoded raw);
+/// Optional write-side hook (used by emit.hpp / craft.hpp / overlay_mut):
+///   static constexpr auto encode(const MyType& v);  // returns WireDecoded or wire_type or expected<..., const char*>
+/// Optional Arrow/SoA/JSON projection hook (used by schema.hpp / soa.hpp):
+///   static constexpr auto to_arrow(const MyType& v); // returns an Arrow-native scalar (e.g. double, uint8_t)
+template <class T>
+struct wire_codec {};
+
+template <class T>
+concept CustomWireCodec = requires {
+  typename wire_codec<std::remove_cvref_t<T>>::wire_type;
+  &wire_codec<std::remove_cvref_t<T>>::decode;
+};
 
 namespace detail {
 
 template <class F> struct wire;  // wire representation of one field type
 
+template <class F>
+  requires CustomWireCodec<F>
+struct wire<F> {
+  using raw_wire = typename wire_codec<std::remove_cvref_t<F>>::wire_type;
+  static constexpr std::size_t bits = wire<raw_wire>::bits;
+  static constexpr bool is_bits = wire<raw_wire>::is_bits;
+  using decoded = std::remove_cvref_t<F>;
+};
+
 template <class T>
-  requires(std::integral<T> || std::floating_point<T>)
+  requires((std::integral<T> || std::floating_point<T>) && !CustomWireCodec<T>)
 struct wire<T> {                                 // native scalar: endianness
   static constexpr std::size_t bits = 8 * sizeof(T);   // chosen at parse time
   static constexpr bool is_bits = false;
@@ -299,6 +327,7 @@ struct wire<std::array<U, N>> {
   static_assert(!wire<U>::is_bits, "arrays of bit fields are not supported");
 };
 template <Described T>
+  requires(!CustomWireCodec<T>)
 struct wire<T> {
   static constexpr std::size_t bits = []() {
     std::size_t total = 0;
@@ -327,6 +356,10 @@ NANOM_HD constexpr auto field_bit_offsets() {
 template <class F> struct bit_order_of { static constexpr int value = -1; };  // not a bit field
 template <unsigned N, bit_order O> struct bit_order_of<ubits<N, O>> { static constexpr int value = int(O); };
 template <unsigned N, bit_order O> struct bit_order_of<ibits<N, O>> { static constexpr int value = int(O); };
+template <CustomWireCodec F>
+struct bit_order_of<F> {
+  static constexpr int value = bit_order_of<typename wire_codec<std::remove_cvref_t<F>>::wire_type>::value;
+};
 
 /// Layout validity: every non-bit field byte-aligned, total a whole number of
 /// bytes, and no byte shared by msb0 and lsb0 bit fields (the two orders fill a
@@ -422,7 +455,10 @@ template <class F, std::size_t BitOff>
 NANOM_HD NANOM_ALWAYS_INLINE constexpr typename wire<F>::decoded decode_field_at(const std::byte* p,
                                                                                  std::endian dflt) {
   using D = typename wire<F>::decoded;
-  if constexpr (std::integral<F> || std::floating_point<F>) {
+  if constexpr (CustomWireCodec<F>) {
+    using W = typename wire_codec<std::remove_cvref_t<F>>::wire_type;
+    return wire_codec<std::remove_cvref_t<F>>::decode(decode_field_at<W, BitOff>(p, dflt));
+  } else if constexpr (std::integral<F> || std::floating_point<F>) {
     using U = uint_for_bytes<sizeof(F)>;
     return std::bit_cast<F>(load_uint_bytes<U>(p + BitOff / 8, dflt));
   } else if constexpr (requires { F::order; F::bits; }) {  // ubits / ibits
@@ -502,7 +538,10 @@ template <class F>
 NANOM_HD constexpr typename wire<F>::decoded decode_field(const std::byte* p, std::size_t bitoff,
                                                  std::endian dflt) {
   using D = typename wire<F>::decoded;
-  if constexpr (std::integral<F> || std::floating_point<F>) {
+  if constexpr (CustomWireCodec<F>) {
+    using W = typename wire_codec<std::remove_cvref_t<F>>::wire_type;
+    return wire_codec<std::remove_cvref_t<F>>::decode(decode_field<W>(p, bitoff, dflt));
+  } else if constexpr (std::integral<F> || std::floating_point<F>) {
     using U = uint_for_bytes<sizeof(F)>;
     return std::bit_cast<F>(load_uint_bytes<U>(p + bitoff / 8, dflt));
   } else if constexpr (requires { F::order; F::bits; }) {  // ubits / ibits
@@ -511,9 +550,7 @@ NANOM_HD constexpr typename wire<F>::decoded decode_field(const std::byte* p, st
     std::uint64_t raw;
     if constexpr (F::order == bit_order::msb0 && (7u + N) <= 64u) {
       // fast path: load the covering bytes as one big-endian word and
-      // shift+mask — O(bytes) instead of read_bits' O(bits) loop. This is the
-      // hot path for network headers (msb0) and is what makes overlay<>()
-      // competitive with a hand-tuned overlay parser.
+      // shift+mask — O(bytes) instead of read_bits' O(bits) loop.
       const std::byte* q = p + bitoff / 8;
       const unsigned startbit = unsigned(bitoff % 8);
       const unsigned nbytes = (startbit + N + 7) / 8;
@@ -521,6 +558,14 @@ NANOM_HD constexpr typename wire<F>::decoded decode_field(const std::byte* p, st
       for (unsigned i = 0; i < nbytes; ++i) w = (w << 8) | std::uint8_t(q[i]);
       const unsigned shift = nbytes * 8 - startbit - N;
       raw = (w >> shift) & (~std::uint64_t(0) >> (64 - N));
+    } else if constexpr (F::order == bit_order::lsb0 && (7u + N) <= 64u) {
+      // symmetric O(bytes) fast path for little-endian bit fields
+      const std::byte* q = p + bitoff / 8;
+      const unsigned startbit = unsigned(bitoff % 8);
+      const unsigned nbytes = (startbit + N + 7) / 8;
+      std::uint64_t w = 0;
+      for (unsigned i = 0; i < nbytes; ++i) w |= std::uint64_t(std::uint8_t(q[i])) << (8 * i);
+      raw = (w >> startbit) & (~std::uint64_t(0) >> (64 - N));
     } else {
       input fake{p + bitoff / 8, p + (bitoff + N + 7) / 8, p};
       raw = read_bits(bit_input{fake, bitoff % 8}, N, F::order)->value;
@@ -577,7 +622,9 @@ NANOM_HD constexpr typename wire<F>::decoded decode_field(const std::byte* p, st
 /// their raw wire bytes instead of being converted to host order).
 template <class F, std::size_t BitOff>
 NANOM_HD NANOM_ALWAYS_INLINE constexpr F assign_field_at(const std::byte* p, std::endian dflt) {
-  if constexpr (requires(F f) { f.raw; typename F::value_type; }) {  // be/le: copy raw
+  if constexpr (CustomWireCodec<F>) {
+    return decode_field_at<F, BitOff>(p, dflt);
+  } else if constexpr (requires(F f) { f.raw; typename F::value_type; }) {  // be/le: copy raw
     F out;
     if consteval {
       for (std::size_t i = 0; i < out.raw.size(); ++i) out.raw[i] = p[BitOff / 8 + i];
@@ -613,7 +660,9 @@ NANOM_HD NANOM_ALWAYS_INLINE constexpr F assign_field_at(const std::byte* p, std
 /// Like decode_field, but produces the FIELD type (runtime bitoff overload for arrays).
 template <class F>
 NANOM_HD constexpr F assign_field(const std::byte* p, std::size_t bitoff, std::endian dflt) {
-  if constexpr (requires(F f) { f.raw; typename F::value_type; }) {  // be/le: copy raw
+  if constexpr (CustomWireCodec<F>) {
+    return decode_field<F>(p, bitoff, dflt);
+  } else if constexpr (requires(F f) { f.raw; typename F::value_type; }) {  // be/le: copy raw
     F out;
     if consteval {
       for (std::size_t i = 0; i < out.raw.size(); ++i) out.raw[i] = p[bitoff / 8 + i];
@@ -851,7 +900,7 @@ struct view {
     } else {
       using F = detail::field_type_at<T, I>;
       constexpr std::size_t off = detail::field_bit_offsets<T>()[I];
-      if constexpr (Described<F>) {
+      if constexpr (Described<F> && !CustomWireCodec<F>) {
 #if NANOM_GENERATION
         return view<F>{p + off / 8, dflt, arena, gen};
 #else
