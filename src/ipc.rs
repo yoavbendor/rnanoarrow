@@ -588,6 +588,12 @@ impl<W: Write> IpcStreamWriter<W> {
         Ok(self.writer)
     }
 
+    /// Write the end-of-stream marker without consuming the writer. Idempotent; later
+    /// [`IpcStreamWriter::write_batch`] calls fail.
+    pub fn finish_in_place(&mut self) -> io::Result<()> {
+        self.write_eos()
+    }
+
     fn write_eos(&mut self) -> io::Result<()> {
         if !self.finished {
             self.writer.write_all(&CONTINUATION_MARKER.to_le_bytes())?;

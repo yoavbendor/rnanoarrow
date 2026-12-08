@@ -42,6 +42,32 @@ The IPC reader returns an error instead of guessing for:
 
 Minimum supported Rust version: 1.75.
 
+## Chunked writing
+
+`ChunkedWriter` fills columns row by row and writes a batch to a sink each time a chunk fills,
+so memory stays at one chunk. Full chunks are frozen without copying.
+
+```rust
+use rnanoarrow::{ChunkedTable, ChunkedWriter, DataType, Field, IpcStreamWriter, Schema};
+
+let schema = Schema::new(vec![
+    Field::new("t_ns", DataType::UInt64, false),
+    Field::new("val", DataType::Float64, true),
+]);
+let table = ChunkedTable::new(schema.clone(), 1 << 16, vec![]).expect("supported schema");
+let sink = IpcStreamWriter::try_new(std::fs::File::create("run.arrows")?, &schema)?;
+let mut w = ChunkedWriter::new(table, sink);
+for i in 0..10_000_000u64 {
+    w.table.push(0, i);
+    if i % 3 == 0 { w.table.push_null(1) } else { w.table.push(1, i as f64) }
+    w.end_row()?;
+}
+w.finish()?; // writes the partial chunk and the end-of-stream marker
+```
+
+Use `spawn_sink(sink, depth)` to write on a background thread, and `BatchSink` to plug in your
+own destination. Dictionary columns take their values once in `ChunkedTable::new`.
+
 ## Tests
 ```
 cargo test                                # pure Rust, including corrupt/truncated-stream fuzzing
