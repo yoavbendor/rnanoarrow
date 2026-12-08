@@ -13,6 +13,7 @@ use crate::buffer::Buffer64;
 use crate::schema::{Column, DataType, Field, RecordBatch, Schema};
 
 const CONTINUATION_MARKER: i32 = -1; // 0xFFFF_FFFF
+const METADATA_VERSION_V4: i16 = 3;
 const METADATA_VERSION_V5: i16 = 4;
 
 const MSG_HEADER_SCHEMA: u8 = 1;
@@ -460,11 +461,22 @@ fn encode_message(fb: &mut FbBuilder, header_type: u8, header_off: FbOff, body_l
     fb.finish(root)
 }
 
+fn invalid_input(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
 /// Streaming writer for standard Apache Arrow IPC Streams (`.arrows`).
+///
+/// Every batch must have the writer's schema (same fields) and pass [`RecordBatch::validate`].
+/// A dictionary is written before the first batch that uses it; when a later batch carries a
+/// different dictionary for the same field, a replacement `DictionaryBatch` (`isDelta = false`)
+/// is written before that batch, as the IPC streaming format allows.
 pub struct IpcStreamWriter<W: Write> {
     writer: W,
+    schema: Schema,
     dict_ids: Vec<Option<i64>>,
-    dicts_emitted: bool,
+    /// Last dictionary written for each field (`None` until first written / for non-dictionary fields).
+    last_dicts: Vec<Option<Column>>,
     finished: bool,
 }
 
@@ -497,42 +509,65 @@ impl<W: Write> IpcStreamWriter<W> {
         let msg_bytes = encode_message(&mut fb, MSG_HEADER_SCHEMA, schema_off, 0);
         write_encapsulated_message(&mut writer, &msg_bytes, &[])?;
 
+        let last_dicts = vec![None; schema.fields.len()];
         Ok(Self {
             writer,
+            schema: schema.clone(),
             dict_ids,
-            dicts_emitted: false,
+            last_dicts,
             finished: false,
         })
     }
 
+    /// Write one batch (preceded by any dictionary it introduces or replaces).
+    ///
+    /// Fails with `InvalidInput`, writing nothing, if the batch's fields differ from the writer's
+    /// schema or a column fails [`Column::validate`].
     pub fn write_batch(&mut self, batch: &RecordBatch) -> io::Result<()> {
-        if !self.dicts_emitted {
-            for (col, did) in batch.columns.iter().zip(self.dict_ids.iter()) {
-                if let (Some(id), Some(dict_col)) = (*did, col.dictionary.as_ref()) {
-                    let mut nodes = Vec::with_capacity(1);
-                    let mut buffers = Vec::with_capacity(3);
-                    let mut slices = Vec::with_capacity(3);
-                    let mut body_len = 0usize;
-                    collect_column_buffers(
-                        dict_col,
-                        &mut nodes,
-                        &mut buffers,
-                        &mut slices,
-                        &mut body_len,
-                    );
-                    let mut fb = FbBuilder::with_capacity(256);
-                    let rb_off = encode_record_batch_table(&mut fb, dict_col.len, &nodes, &buffers);
-                    let mut dfields = vec![(1, FbVal::Ref(rb_off))];
-                    if id != 0 {
-                        dfields.push((0, FbVal::I64(id)));
-                    }
-                    let db_off = fb.build_table(3, &dfields);
-                    let msg_bytes =
-                        encode_message(&mut fb, MSG_HEADER_DICTIONARY_BATCH, db_off, body_len);
-                    write_encapsulated_message(&mut self.writer, &msg_bytes, &slices)?;
-                }
+        if self.finished {
+            return Err(invalid_input("IPC stream already finished"));
+        }
+        if batch.schema.fields != self.schema.fields {
+            return Err(invalid_input(
+                "batch schema does not match the IPC stream writer's schema",
+            ));
+        }
+        batch.validate().map_err(invalid_input)?;
+
+        for (fi, (col, did)) in batch.columns.iter().zip(self.dict_ids.iter()).enumerate() {
+            let Some(id) = *did else { continue };
+            let dict_col = col
+                .dictionary
+                .as_ref()
+                .ok_or_else(|| invalid_input("dictionary column without dictionary values"))?;
+            let unchanged = self.last_dicts[fi]
+                .as_ref()
+                .is_some_and(|prev| prev.same_content(dict_col));
+            if unchanged {
+                continue;
             }
-            self.dicts_emitted = true;
+            let mut nodes = Vec::with_capacity(1);
+            let mut buffers = Vec::with_capacity(3);
+            let mut slices = Vec::with_capacity(3);
+            let mut body_len = 0usize;
+            collect_column_buffers(
+                dict_col,
+                &mut nodes,
+                &mut buffers,
+                &mut slices,
+                &mut body_len,
+            );
+            let mut fb = FbBuilder::with_capacity(256);
+            let rb_off = encode_record_batch_table(&mut fb, dict_col.len, &nodes, &buffers);
+            let mut dfields = vec![(1, FbVal::Ref(rb_off))];
+            if id != 0 {
+                dfields.push((0, FbVal::I64(id)));
+            }
+            let db_off = fb.build_table(3, &dfields);
+            let msg_bytes =
+                encode_message(&mut fb, MSG_HEADER_DICTIONARY_BATCH, db_off, body_len);
+            write_encapsulated_message(&mut self.writer, &msg_bytes, &slices)?;
+            self.last_dicts[fi] = Some((**dict_col).clone());
         }
 
         let mut nodes = Vec::with_capacity(batch.columns.len());
@@ -553,6 +588,12 @@ impl<W: Write> IpcStreamWriter<W> {
         Ok(self.writer)
     }
 
+    /// Write the end-of-stream marker without consuming the writer. Idempotent; later
+    /// [`IpcStreamWriter::write_batch`] calls fail.
+    pub fn finish_in_place(&mut self) -> io::Result<()> {
+        self.write_eos()
+    }
+
     fn write_eos(&mut self) -> io::Result<()> {
         if !self.finished {
             self.writer.write_all(&CONTINUATION_MARKER.to_le_bytes())?;
@@ -564,6 +605,7 @@ impl<W: Write> IpcStreamWriter<W> {
 }
 
 /// Convenience: write a schema and slice of batches as a complete Arrow IPC Stream into `w`.
+/// The same checks as [`IpcStreamWriter::write_batch`] apply.
 pub fn write_ipc_stream<W: Write>(
     w: W,
     schema: &Schema,
@@ -598,12 +640,15 @@ impl<'a> FbTable<'a> {
     }
 
     fn at(buf: &'a [u8], table_pos: usize) -> Result<Self, String> {
-        if table_pos + 4 > buf.len() {
+        if table_pos.saturating_add(4) > buf.len() {
             return Err("FlatBuffer table out of bounds".into());
         }
         let soff = read_i32(buf, table_pos)?;
-        let vtable_pos = (table_pos as isize - soff as isize) as usize;
-        if vtable_pos + 4 > buf.len() {
+        let vtable_pos = (table_pos as i64)
+            .checked_sub(soff as i64)
+            .and_then(|p| usize::try_from(p).ok())
+            .ok_or("FlatBuffer vtable out of bounds")?;
+        if vtable_pos.saturating_add(4) > buf.len() {
             return Err("FlatBuffer vtable out of bounds".into());
         }
         let vtable_len = read_u16(buf, vtable_pos)? as usize;
@@ -665,6 +710,14 @@ impl<'a> FbTable<'a> {
         Some(p + rel)
     }
 
+    /// Number of elements in a vector field (0 when absent).
+    fn vec_len(&self, slot: usize) -> Result<usize, String> {
+        match self.deref_pos(slot) {
+            None => Ok(0),
+            Some(p) => Ok(read_u32(self.buf, p)? as usize),
+        }
+    }
+
     fn table(&self, slot: usize) -> Option<Result<FbTable<'a>, String>> {
         self.deref_pos(slot).map(|p| FbTable::at(self.buf, p))
     }
@@ -674,7 +727,7 @@ impl<'a> FbTable<'a> {
             return Ok(None);
         };
         let len = read_u32(self.buf, p)? as usize;
-        if p + 4 + len > self.buf.len() {
+        if p.saturating_add(4).saturating_add(len) > self.buf.len() {
             return Err("FlatBuffer string out of bounds".into());
         }
         let s = std::str::from_utf8(&self.buf[p + 4..p + 4 + len])
@@ -687,6 +740,9 @@ impl<'a> FbTable<'a> {
             return Ok(Vec::new());
         };
         let len = read_u32(self.buf, p)? as usize;
+        if len.saturating_mul(4) > self.buf.len().saturating_sub(p + 4) {
+            return Err("FlatBuffer vector out of bounds".into());
+        }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             let elem_p = p + 4 + i * 4;
@@ -701,6 +757,9 @@ impl<'a> FbTable<'a> {
             return Ok(Vec::new());
         };
         let len = read_u32(self.buf, p)? as usize;
+        if len.saturating_mul(16) > self.buf.len().saturating_sub(p + 4) {
+            return Err("FlatBuffer struct vector out of bounds".into());
+        }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             let ep = p + 4 + i * 16;
@@ -711,23 +770,23 @@ impl<'a> FbTable<'a> {
 }
 
 fn read_u16(b: &[u8], p: usize) -> Result<u16, String> {
-    let s = b.get(p..p + 2).ok_or("FlatBuffer u16 out of bounds")?;
+    let s = b.get(p..p.saturating_add(2)).ok_or("FlatBuffer u16 out of bounds")?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 fn read_i16(b: &[u8], p: usize) -> Result<i16, String> {
-    let s = b.get(p..p + 2).ok_or("FlatBuffer i16 out of bounds")?;
+    let s = b.get(p..p.saturating_add(2)).ok_or("FlatBuffer i16 out of bounds")?;
     Ok(i16::from_le_bytes([s[0], s[1]]))
 }
 fn read_u32(b: &[u8], p: usize) -> Result<u32, String> {
-    let s = b.get(p..p + 4).ok_or("FlatBuffer u32 out of bounds")?;
+    let s = b.get(p..p.saturating_add(4)).ok_or("FlatBuffer u32 out of bounds")?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn read_i32(b: &[u8], p: usize) -> Result<i32, String> {
-    let s = b.get(p..p + 4).ok_or("FlatBuffer i32 out of bounds")?;
+    let s = b.get(p..p.saturating_add(4)).ok_or("FlatBuffer i32 out of bounds")?;
     Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn read_i64(b: &[u8], p: usize) -> Result<i64, String> {
-    let s = b.get(p..p + 8).ok_or("FlatBuffer i64 out of bounds")?;
+    let s = b.get(p..p.saturating_add(8)).ok_or("FlatBuffer i64 out of bounds")?;
     Ok(i64::from_le_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
@@ -772,7 +831,10 @@ fn decode_type(ty_tag: u8, ty_tbl: FbTable<'_>) -> Result<DataType, String> {
         FB_TYPE_LARGE_UTF8 => Ok(DataType::LargeUtf8),
         FB_TYPE_BINARY => Ok(DataType::Binary),
         FB_TYPE_LARGE_BINARY => Ok(DataType::LargeBinary),
-        FB_TYPE_FIXED_SIZE_BINARY => Ok(DataType::FixedSizeBinary(ty_tbl.i32(0, 0))),
+        FB_TYPE_FIXED_SIZE_BINARY => match ty_tbl.i32(0, 0) {
+            w if w >= 0 => Ok(DataType::FixedSizeBinary(w)),
+            w => Err(format!("negative FixedSizeBinary byteWidth {w}")),
+        },
         other => Err(format!("unsupported Arrow IPC FlatBuffer Type tag {other}")),
     }
 }
@@ -801,7 +863,7 @@ fn decode_column_from_body(
         *buf_idx += 1;
         let off = usize::try_from(off).map_err(|_| "negative Buffer offset")?;
         let blen = usize::try_from(blen).map_err(|_| "negative Buffer length")?;
-        if off.checked_add(blen).is_none_or(|e| e > body.len()) {
+        if off.checked_add(blen).map_or(true, |e| e > body.len()) {
             return Err("RecordBatch Buffer exceeds message body".into());
         }
         Ok(body.slice_bytes(off, blen))
@@ -892,16 +954,22 @@ pub fn read_ipc_stream_zero_copy(
             break; // End-of-stream marker
         }
         let meta_len = usize::try_from(meta_len).map_err(|_| "negative IPC metadata size")?;
-        if pos + meta_len > bytes.len() {
+        if meta_len > bytes.len() - pos {
             return Err("truncated IPC metadata FlatBuffer".into());
         }
         let meta_slice = &bytes[pos..pos + meta_len];
         pos += meta_len;
 
         let msg = FbTable::root(meta_slice)?;
+        let version = msg.i16(0, 0);
+        if version != METADATA_VERSION_V4 && version != METADATA_VERSION_V5 {
+            return Err(format!(
+                "unsupported IPC MetadataVersion {version} (need V4 or V5)"
+            ));
+        }
         let header_type = msg.u8(1, 0);
         let body_len = usize::try_from(msg.i64(3, 0)).map_err(|_| "negative IPC bodyLength")?;
-        if pos + body_len > bytes.len() {
+        if body_len > bytes.len() - pos {
             return Err("truncated IPC message body".into());
         }
         let body_buf = stream_buf.slice_bytes(pos, body_len);
@@ -909,12 +977,23 @@ pub fn read_ipc_stream_zero_copy(
 
         match header_type {
             MSG_HEADER_SCHEMA => {
+                if schema.is_some() {
+                    return Err("second Schema message in IPC stream".into());
+                }
                 let st = msg.table(2).ok_or("Schema message missing header")??;
+                // Schema.endianness: 0 = Little, 1 = Big. Buffers are used as native
+                // little-endian bytes, so a big-endian stream would decode to garbage.
+                if st.i16(0, 0) != 0 {
+                    return Err("big-endian Arrow IPC streams are not supported".into());
+                }
                 let f_tables = st.table_vec(1)?;
                 let mut fields = Vec::with_capacity(f_tables.len());
                 field_dict_ids.clear();
                 for ft in f_tables {
                     let name = ft.str(0)?.unwrap_or("").to_string();
+                    if ft.vec_len(5)? > 0 {
+                        return Err(format!("field `{name}` has children: nested types are not supported"));
+                    }
                     let nullable = ft.bool(1, false);
                     let ty_tag = ft.u8(2, 0);
                     let ty_tbl = ft.table(3).ok_or("Field missing type table")??;
@@ -958,7 +1037,17 @@ pub fn read_ipc_stream_zero_copy(
                     .table(2)
                     .ok_or("DictionaryBatch message missing header")??;
                 let id = db.i64(0, 0);
+                if db.bool(2, false) {
+                    return Err(format!(
+                        "delta DictionaryBatch (id {id}) is not supported"
+                    ));
+                }
                 let rb = db.table(1).ok_or("DictionaryBatch missing data")??;
+                if rb.field_pos(3).is_some() {
+                    return Err("compressed IPC bodies are not supported".into());
+                }
+                let dict_rows =
+                    usize::try_from(rb.i64(0, 0)).map_err(|_| "negative dictionary length")?;
                 let nodes = rb.i64_pair_vec(1)?;
                 let buffers = rb.i64_pair_vec(2)?;
                 let val_dt = dict_value_types
@@ -977,6 +1066,23 @@ pub fn read_ipc_stream_zero_copy(
                     &dictionaries,
                     None,
                 )?;
+                if n_ix != nodes.len() || b_ix != buffers.len() {
+                    return Err(format!(
+                        "DictionaryBatch {id} has {} nodes / {} buffers, expected {n_ix} / {b_ix}",
+                        nodes.len(),
+                        buffers.len()
+                    ));
+                }
+                if col.len != dict_rows {
+                    return Err(format!(
+                        "DictionaryBatch {id} declares {dict_rows} rows but its node has {}",
+                        col.len
+                    ));
+                }
+                col.validate()
+                    .map_err(|e| format!("DictionaryBatch {id}: {e}"))?;
+                let mut col = col;
+                col.trim_to_len();
                 dictionaries.insert(id, col);
             }
             MSG_HEADER_RECORD_BATCH => {
@@ -985,6 +1091,9 @@ pub fn read_ipc_stream_zero_copy(
                     .ok_or("RecordBatch arrived before Schema message")?
                     .clone();
                 let rb = msg.table(2).ok_or("RecordBatch message missing header")??;
+                if rb.field_pos(3).is_some() {
+                    return Err("compressed IPC bodies are not supported".into());
+                }
                 let num_rows = usize::try_from(rb.i64(0, 0)).map_err(|_| "negative batch rows")?;
                 let nodes = rb.i64_pair_vec(1)?;
                 let buffers = rb.i64_pair_vec(2)?;
@@ -1003,13 +1112,31 @@ pub fn read_ipc_stream_zero_copy(
                         *did,
                     )?);
                 }
-                batches.push(RecordBatch {
+                if n_ix != nodes.len() || b_ix != buffers.len() {
+                    return Err(format!(
+                        "RecordBatch has {} nodes / {} buffers, schema needs {n_ix} / {b_ix}",
+                        nodes.len(),
+                        buffers.len()
+                    ));
+                }
+                let mut batch = RecordBatch {
                     schema: cur_schema,
                     num_rows,
                     columns,
-                });
+                };
+                batch
+                    .validate()
+                    .map_err(|e| format!("RecordBatch {}: {e}", batches.len()))?;
+                for c in &mut batch.columns {
+                    c.trim_to_len();
+                }
+                batches.push(batch);
             }
-            _ => {}
+            other => {
+                return Err(format!(
+                    "unsupported IPC message header type {other} (Tensor / SparseTensor?)"
+                ));
+            }
         }
     }
 
@@ -1021,4 +1148,139 @@ pub fn read_ipc_stream_zero_copy(
 pub fn read_ipc_stream(bytes: &[u8]) -> Result<(Schema, Vec<RecordBatch>), String> {
     let aligned = Buffer64::from_bytes(bytes);
     read_ipc_stream_zero_copy(&aligned)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Hand-built messages for the features the reader must refuse rather than misread.
+
+    use super::*;
+
+    fn frame(out: &mut Vec<u8>, msg: &[u8], body: &[u8]) {
+        write_encapsulated_message(out, msg, &[body]).unwrap();
+    }
+
+    /// Schema message with one `int32` field; `endianness` 0 = Little, 1 = Big.
+    fn schema_msg(endianness: i16, nested: bool) -> Vec<u8> {
+        let mut fb = FbBuilder::with_capacity(256);
+        let name = fb.create_string("x");
+        let (tag, ty) = encode_type_table(&mut fb, &DataType::Int32);
+        let children = if nested {
+            let child = encode_field(&mut fb, &Field::new("c", DataType::Int32, false), None);
+            fb.create_offset_vector(&[child])
+        } else {
+            fb.create_offset_vector(&[])
+        };
+        let field = fb.build_table(
+            7,
+            &[
+                (0, FbVal::Ref(name)),
+                (2, FbVal::U8(tag)),
+                (3, FbVal::Ref(ty)),
+                (5, FbVal::Ref(children)),
+            ],
+        );
+        let fields = fb.create_offset_vector(&[field]);
+        let mut sf = vec![(1, FbVal::Ref(fields))];
+        if endianness != 0 {
+            sf.push((0, FbVal::I16(endianness)));
+        }
+        let st = fb.build_table(4, &sf);
+        encode_message(&mut fb, MSG_HEADER_SCHEMA, st, 0)
+    }
+
+    /// One-row `int32` RecordBatch message, optionally with a `compression` table.
+    fn batch_msg(compressed: bool) -> (Vec<u8>, Vec<u8>) {
+        let body = 7i32.to_le_bytes().to_vec();
+        let mut fb = FbBuilder::with_capacity(256);
+        let nodes = fb.create_i64_pair_vector(&[(1, 0)]);
+        let bufs = fb.create_i64_pair_vector(&[(0, 0), (0, 4)]);
+        let mut f = vec![
+            (0, FbVal::I64(1)),
+            (1, FbVal::Ref(nodes)),
+            (2, FbVal::Ref(bufs)),
+        ];
+        if compressed {
+            // BodyCompression { codec: LZ4_FRAME (0), method: BUFFER (0) }
+            let comp = fb.build_table(2, &[(0, FbVal::U8(0))]);
+            f.push((3, FbVal::Ref(comp)));
+        }
+        let rb = fb.build_table(5, &f);
+        (encode_message(&mut fb, MSG_HEADER_RECORD_BATCH, rb, 64), body)
+    }
+
+    fn stream(parts: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (m, b) in parts {
+            frame(&mut out, m, b);
+        }
+        out.extend_from_slice(&CONTINUATION_MARKER.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn hand_built_plain_stream_reads() {
+        let bytes = stream(&[(schema_msg(0, false), vec![]), batch_msg(false)]);
+        let (schema, batches) = read_ipc_stream(&bytes).unwrap();
+        assert_eq!(schema.fields[0].data_type, DataType::Int32);
+        assert_eq!(batches[0].columns[0].values_typed::<i32>(), &[7]);
+    }
+
+    #[test]
+    fn big_endian_schema_is_rejected() {
+        let bytes = stream(&[(schema_msg(1, false), vec![])]);
+        let err = read_ipc_stream(&bytes).unwrap_err();
+        assert!(err.contains("big-endian"), "{err}");
+    }
+
+    #[test]
+    fn nested_field_is_rejected() {
+        let bytes = stream(&[(schema_msg(0, true), vec![])]);
+        let err = read_ipc_stream(&bytes).unwrap_err();
+        assert!(err.contains("nested"), "{err}");
+    }
+
+    #[test]
+    fn compressed_batch_is_rejected() {
+        let bytes = stream(&[(schema_msg(0, false), vec![]), batch_msg(true)]);
+        let err = read_ipc_stream(&bytes).unwrap_err();
+        assert!(err.contains("compressed"), "{err}");
+    }
+
+    #[test]
+    fn delta_dictionary_is_rejected() {
+        let mut fb = FbBuilder::with_capacity(256);
+        let nodes = fb.create_i64_pair_vector(&[(0, 0)]);
+        let bufs = fb.create_i64_pair_vector(&[(0, 0), (0, 0), (0, 0)]);
+        let rb = fb.build_table(5, &[(1, FbVal::Ref(nodes)), (2, FbVal::Ref(bufs))]);
+        let db = fb.build_table(3, &[(1, FbVal::Ref(rb)), (2, FbVal::U8(1))]);
+        let msg = encode_message(&mut fb, MSG_HEADER_DICTIONARY_BATCH, db, 0);
+        let bytes = stream(&[(schema_msg(0, false), vec![]), (msg, vec![])]);
+        let err = read_ipc_stream(&bytes).unwrap_err();
+        assert!(err.contains("delta"), "{err}");
+    }
+
+    #[test]
+    fn tensor_message_is_rejected() {
+        let mut fb = FbBuilder::with_capacity(64);
+        let t = fb.build_table(0, &[]);
+        let msg = encode_message(&mut fb, 4, t, 0);
+        let bytes = stream(&[(schema_msg(0, false), vec![]), (msg, vec![])]);
+        let err = read_ipc_stream(&bytes).unwrap_err();
+        assert!(err.contains("header type 4"), "{err}");
+    }
+
+    #[test]
+    fn old_metadata_version_is_rejected() {
+        let mut fb = FbBuilder::with_capacity(64);
+        let t = fb.build_table(4, &[]);
+        let root = fb.build_table(
+            5,
+            &[(0, FbVal::I16(2)), (1, FbVal::U8(MSG_HEADER_SCHEMA)), (2, FbVal::Ref(t))],
+        );
+        let msg = fb.finish(root);
+        let err = read_ipc_stream(&stream(&[(msg, vec![])])).unwrap_err();
+        assert!(err.contains("MetadataVersion"), "{err}");
+    }
 }

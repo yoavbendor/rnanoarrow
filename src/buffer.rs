@@ -1,6 +1,11 @@
 // Licensed under the Apache License, Version 2.0.
 
-//! 64-byte aligned zero-copy buffers for Apache Arrow on 100% stable Rust.
+//! Zero-copy buffers for Apache Arrow on 100% stable Rust.
+//!
+//! Buffers allocated by this crate ([`Vec64`], [`Buffer64::from_bytes`], builders) start on a
+//! 64-byte boundary. A [`Buffer64`] can also view memory it did not allocate: a buffer imported
+//! from C keeps the producer's alignment, and [`Buffer64::slice_bytes`] (used by the zero-copy IPC
+//! reader) starts wherever the slice starts. Use [`Buffer64::is_aligned_64`] to check.
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, realloc, Layout};
 use std::ops::{Deref, DerefMut};
@@ -60,7 +65,10 @@ enum BufferOwner {
     Foreign(Arc<dyn Send + Sync>),
 }
 
-/// Immutable, reference-counted, 64-byte aligned byte buffer (`O(1)` clone and slice).
+/// Immutable, reference-counted byte buffer (`O(1)` clone and slice).
+///
+/// 64-byte aligned when this crate allocated it; foreign and sliced buffers keep the alignment
+/// of their source (see the module docs).
 #[derive(Clone)]
 pub struct Buffer64 {
     ptr: NonNull<u8>,
@@ -75,7 +83,7 @@ impl std::fmt::Debug for Buffer64 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Buffer64")
             .field("len", &self.len)
-            .field("aligned_64", &(self.as_ptr() as usize % ARROW_ALIGNMENT == 0))
+            .field("aligned_64", &self.is_aligned_64())
             .finish()
     }
 }
@@ -144,6 +152,13 @@ impl Buffer64 {
         self.len == 0
     }
 
+    /// True when the data pointer sits on a 64-byte boundary (always for empty buffers and for
+    /// buffers this crate allocated; not guaranteed for foreign or sliced buffers).
+    #[inline]
+    pub fn is_aligned_64(&self) -> bool {
+        self.len == 0 || (self.ptr.as_ptr() as usize) % ARROW_ALIGNMENT == 0
+    }
+
     #[inline]
     pub fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
@@ -159,6 +174,7 @@ impl Buffer64 {
     }
 
     /// Zero-copy slice `[offset .. offset + len]` sharing the same backing allocation.
+    /// The result is 64-byte aligned only if `offset` keeps it there.
     pub fn slice_bytes(&self, offset: usize, len: usize) -> Self {
         assert!(offset.checked_add(len).is_some_and(|end| end <= self.len));
         if len == 0 {
@@ -437,7 +453,7 @@ impl BitmapBuilder {
 
     pub fn with_capacity(bits: usize) -> Self {
         Self {
-            bytes: Vec64::with_capacity((bits + 7) / 8),
+            bytes: Vec64::with_capacity(bits.div_ceil(8)),
             bit_len: 0,
             null_count: 0,
         }
