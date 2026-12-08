@@ -379,6 +379,14 @@ impl ChunkedTable {
             c.data_type
         );
         debug_assert_eq!(c.len, rows, "column {col} received two values for one row");
+        // Checked in release too: a wrong width would silently shift every later row.
+        assert_eq!(
+            mem::size_of::<T>(),
+            c.width,
+            "push::<{}> into column {col} of type {:?}",
+            std::any::type_name::<T>(),
+            c.data_type
+        );
         // SAFETY: `ArrowPrimitive` types are plain old data with no padding, so their bytes can be read.
         let bytes =
             unsafe { slice::from_raw_parts(&v as *const T as *const u8, mem::size_of::<T>()) };

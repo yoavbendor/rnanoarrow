@@ -399,3 +399,14 @@ fn count_messages(bytes: &[u8], header: u8) -> usize {
     }
     n
 }
+
+#[test]
+#[should_panic(expected = "push::<u64> into column 0")]
+fn pushing_a_value_of_the_wrong_width_panics_in_every_build() {
+    let schema = Schema {
+        fields: vec![Field::new("a", DataType::UInt8, false)],
+        metadata: Default::default(),
+    };
+    let mut t = ChunkedTable::new(schema, 4, vec![]).unwrap();
+    t.push::<u64>(0, 7);
+}
