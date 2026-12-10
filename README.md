@@ -74,7 +74,9 @@ own destination. Dictionary columns take their values once in `ChunkedTable::new
 
 It compiles vendored C++23, so it needs **GCC 12+ or clang 16+** (Apple clang 15+), measured: GCC 11
 has no `if consteval`, clang 14 and 15 reject the vendored consteval initializers. Clang also needs a
-C++ library with `std::byteswap` (libstdc++ 12+ or libc++ 16+). MSVC is not tested.
+C++ library with `std::byteswap` (libstdc++ 12+ or libc++ 16+). Clang 17 alone cannot build it
+with libstdc++ 14+ (a clang 17 bug with the C++23 tuple-like `std::tuple` constructor); clang 16
+and 18 can. MSVC is not tested.
 The build script checks this first; an older default compiler (GCC 11 on Ubuntu
 22.04, for example) stops the build with a message naming it. Pick another with `CXX`:
 
@@ -83,7 +85,7 @@ CXX=g++-13 cargo build --features parquet
 ```
 
 or keep it for a project in `.cargo/config.toml` (`[env]` then `CXX = "g++-13"`). CI builds the floor
-(GCC 12, clang 16) and checks that GCC 11 and clang 15 fail with that message (`cxx-floor` in `ci.yml`).
+(GCC 12, clang 16) and checks that GCC 11, clang 15 and clang 17 (with libstdc++ 14) fail with that message (`cxx-floor` in `ci.yml`).
 
 **Reading:** `parquet::ParquetReader` is an iterator of `RecordBatch`, one per row group, read
 through [parquet2nanoarrow](https://github.com/yoavbendor/parquet2nanoarrow) (p2n, vendored). It takes

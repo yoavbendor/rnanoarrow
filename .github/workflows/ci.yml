@@ -42,6 +42,8 @@ jobs:
           - { os: ubuntu-22.04, pkg: g++-12, cxx: g++-12, expect: pass }
           - { os: ubuntu-24.04, pkg: clang-15, cxx: clang++-15, expect: fail }
           - { os: ubuntu-24.04, pkg: clang-16, cxx: clang++-16, expect: pass }
+          # clang 17 only: rejects libstdc++ 14's tuple-like std::tuple constructor (runner has GCC 14)
+          - { os: ubuntu-24.04, pkg: clang-17, cxx: clang++-17, expect: fail }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

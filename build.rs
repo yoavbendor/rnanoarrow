@@ -101,13 +101,16 @@ mod native {
     #[cfg(feature = "parquet")]
     fn check_cxx23() {
         // The version gate is what the vendored code needs, measured: clang 14 and 15 reject nanom's
-        // consteval member initializers, GCC 11 rejects `if consteval`. The feature lines catch an
+        // consteval member initializers, GCC 11 rejects `if consteval`, and clang 17 (only 17) rejects
+        // libstdc++ 14's C++23 tuple-like std::tuple constructor that nanom's field tuples reach. The feature lines catch an
         // old C++ library under a new compiler (clang on GCC 11's libstdc++ has no std::byteswap).
         const PROBE: &str = "#include <bit>\n#include <cstdint>\n\
             #if defined(__apple_build_version__)\n\
             #if __clang_major__ < 15\n#error \"Apple clang < 15\"\n#endif\n\
             #elif defined(__clang__)\n\
             #if __clang_major__ < 16\n#error \"clang < 16\"\n#endif\n\
+            #if __clang_major__ == 17 && defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 14\n\
+            #error \"clang 17 with libstdc++ 14+\"\n#endif\n\
             #elif defined(__GNUC__)\n\
             #if __GNUC__ < 12\n#error \"GCC < 12\"\n#endif\n\
             #endif\n\
@@ -138,7 +141,8 @@ mod native {
         );
         panic!(
             "\n\nrnanoarrow's `parquet` feature needs a C++23 compiler: GCC >= 12 or clang >= 16 \
-             (Apple clang >= 15), with a C++ library that has `std::byteswap` (libstdc++ 12+).\n\
+             (Apple clang >= 15), with a C++ library that has `std::byteswap` (libstdc++ 12+). \
+             Clang 17 cannot build it with libstdc++ 14 or newer: use clang 16 or 18+.\n\
              The C++ compiler found was `{}` ({version}), and it cannot build them.\n\
              Choose a newer one with the CXX environment variable, for example:\n    \
              CXX=g++-13 cargo build\n\
