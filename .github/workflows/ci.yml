@@ -31,20 +31,22 @@ jobs:
       - run: cargo test --locked --features c_nanoarrow_tests
       - run: cargo test --locked --features parquet
   cxx-floor:
-    # The `parquet` feature's C++23 floor (build.rs `check_cxx23`): GCC 11 must fail with the
-    # build script's message, GCC 12 and clang 17 must build. Raise these with the floor.
+    # The `parquet` feature's measured C++ floor (build.rs `check_cxx23`): the newest compiler
+    # below it must stop with the build script's message, the floor itself must build and test.
+    # GCC 12 and clang 16 are also what common HPC module trees carry. Move both with the floor.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, cxx: g++-11, expect: fail }
-          - { os: ubuntu-22.04, cxx: g++-12, expect: pass }
-          - { os: ubuntu-24.04, cxx: clang++-17, expect: pass }
+          - { os: ubuntu-22.04, pkg: g++-11, cxx: g++-11, expect: fail }
+          - { os: ubuntu-22.04, pkg: g++-12, cxx: g++-12, expect: pass }
+          - { os: ubuntu-24.04, pkg: clang-15, cxx: clang++-15, expect: fail }
+          - { os: ubuntu-24.04, pkg: clang-16, cxx: clang++-16, expect: pass }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y ${{ matrix.cxx == 'clang++-17' && 'clang-17' || matrix.cxx }}
+      - run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }}
       - run: ${{ matrix.cxx }} --version
       - name: build with ${{ matrix.cxx }} (expect ${{ matrix.expect }})
         env:
@@ -60,5 +62,5 @@ jobs:
             cargo test --features parquet
           else
             test $rc -ne 0
-            grep -q "needs a C++23 compiler: GCC >= 12" build.log
+            grep -q "needs a C++23 compiler: GCC >= 12 or clang >= 16" build.log
           fi

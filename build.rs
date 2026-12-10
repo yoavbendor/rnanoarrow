@@ -44,8 +44,8 @@ mod native {
             let zstd_include = std::env::var("DEP_ZSTD_INCLUDE")
                 .expect("zstd-sys must export its include directory (DEP_ZSTD_INCLUDE)");
             let mut cpp = cc::Build::new();
-            cpp.cpp(true)
-                .std("c++23")
+            cpp.cpp(true);
+            cpp.std(cxx_std(&cpp))
                 .include("vendor/nanoarrow")
                 .include("vendor/n2p/include")
                 .include("vendor/n2p/src")
@@ -59,8 +59,8 @@ mod native {
             // parquet2nanoarrow reader (C++23). Built without zlib (P2N_HAVE_ZLIB) and without S3
             // (P2N_HAVE_S3): s3_source.cpp then only defines the s3:// fallbacks, with no curl use.
             let mut p2n = cc::Build::new();
-            p2n.cpp(true)
-                .std("c++23")
+            p2n.cpp(true);
+            p2n.std(cxx_std(&p2n))
                 .include("vendor/nanoarrow")
                 .include("vendor/p2n/include")
                 .include("vendor/p2n/src")
@@ -84,12 +84,33 @@ mod native {
         }
     }
 
+    /// `-std=c++2b`, not `c++23`: the same standard, and the spelling GCC 11+ and clang 13+ accept
+    /// (clang takes `c++23` only from 17), so the floor is set by the code, not by the flag.
+    #[cfg(feature = "parquet")]
+    fn cxx_std(b: &cc::Build) -> &'static str {
+        if b.get_compiler().is_like_msvc() {
+            "c++23"
+        } else {
+            "c++2b"
+        }
+    }
+
     /// The C++23 the bundled parquet code needs (`if consteval`, `std::byteswap`), probed before the
     /// real build so an older compiler fails with one message that says what to do, not pages of
-    /// parse errors. Minimums: GCC 12, clang 17 (the first to take `-std=c++23`), MSVC 19.34.
+    /// parse errors. Minimums, measured: GCC 12, clang 16 (Apple clang 15). MSVC is not tested.
     #[cfg(feature = "parquet")]
     fn check_cxx23() {
+        // The version gate is what the vendored code needs, measured: clang 14 and 15 reject nanom's
+        // consteval member initializers, GCC 11 rejects `if consteval`. The feature lines catch an
+        // old C++ library under a new compiler (clang on GCC 11's libstdc++ has no std::byteswap).
         const PROBE: &str = "#include <bit>\n#include <cstdint>\n\
+            #if defined(__apple_build_version__)\n\
+            #if __clang_major__ < 15\n#error \"Apple clang < 15\"\n#endif\n\
+            #elif defined(__clang__)\n\
+            #if __clang_major__ < 16\n#error \"clang < 16\"\n#endif\n\
+            #elif defined(__GNUC__)\n\
+            #if __GNUC__ < 12\n#error \"GCC < 12\"\n#endif\n\
+            #endif\n\
             constexpr int f() { if consteval { return 1; } else { return 0; } }\n\
             static_assert(f() == 1);\n\
             std::uint32_t g(std::uint32_t x) { return std::byteswap(x); }\n";
@@ -97,7 +118,8 @@ mod native {
         let src = out.join("cxx23_probe.cpp");
         std::fs::write(&src, PROBE).expect("write the C++23 probe");
         let mut b = cc::Build::new();
-        b.cpp(true).std("c++23").cargo_metadata(false).warnings(false).file(&src);
+        b.cpp(true);
+        b.std(cxx_std(&b)).cargo_metadata(false).warnings(false).file(&src);
         if b.try_compile("rnanoarrow_cxx23_probe").is_ok() {
             return;
         }
@@ -110,13 +132,13 @@ mod native {
             .and_then(|v| v.lines().next().map(str::to_string))
             .unwrap_or_else(|| "version unknown".to_string());
         println!(
-            "cargo:warning=rnanoarrow (feature parquet) needs C++23: GCC >= 12 or clang >= 17; `{}` \
+            "cargo:warning=rnanoarrow (feature parquet) needs C++23: GCC >= 12 or clang >= 16; `{}` \
              cannot build it. Set CXX, e.g. CXX=g++-13",
             cxx.path().display()
         );
         panic!(
-            "\n\nrnanoarrow's `parquet` feature needs a C++23 compiler: GCC >= 12, clang >= 17 or \
-             MSVC >= 19.34 (it uses `if consteval` and `std::byteswap`).\n\
+            "\n\nrnanoarrow's `parquet` feature needs a C++23 compiler: GCC >= 12 or clang >= 16 \
+             (Apple clang >= 15), with a C++ library that has `std::byteswap` (libstdc++ 12+).\n\
              The C++ compiler found was `{}` ({version}), and it cannot build them.\n\
              Choose a newer one with the CXX environment variable, for example:\n    \
              CXX=g++-13 cargo build\n\
