@@ -72,6 +72,17 @@ own destination. Dictionary columns take their values once in `ChunkedTable::new
 
 `features = ["parquet"]` adds Parquet input and output.
 
+It compiles vendored C++23, so it needs **GCC 12+, clang 17+ or MSVC 19.34+** (`if consteval`,
+`std::byteswap`). The build script checks this first; an older default compiler (GCC 11 on Ubuntu
+22.04, for example) stops the build with a message naming it. Pick another with `CXX`:
+
+```bash
+CXX=g++-13 cargo build --features parquet
+```
+
+or keep it for a project in `.cargo/config.toml` (`[env]` then `CXX = "g++-13"`). CI builds the floor
+(GCC 12, clang 17) and checks that GCC 11 fails with that message (`cxx-floor` in `ci.yml`).
+
 **Reading:** `parquet::ParquetReader` is an iterator of `RecordBatch`, one per row group, read
 through [parquet2nanoarrow](https://github.com/yoavbendor/parquet2nanoarrow) (p2n, vendored). It takes
 an optional column projection, and `parquet::read_parquet(path, columns)` returns the schema and all

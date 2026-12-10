@@ -40,6 +40,7 @@ mod native {
 
         #[cfg(feature = "parquet")]
         {
+            check_cxx23();
             let zstd_include = std::env::var("DEP_ZSTD_INCLUDE")
                 .expect("zstd-sys must export its include directory (DEP_ZSTD_INCLUDE)");
             let mut cpp = cc::Build::new();
@@ -81,5 +82,48 @@ mod native {
             }
             p2n.compile("rnanoarrow_p2n");
         }
+    }
+
+    /// The C++23 the bundled parquet code needs (`if consteval`, `std::byteswap`), probed before the
+    /// real build so an older compiler fails with one message that says what to do, not pages of
+    /// parse errors. Minimums: GCC 12, clang 17 (the first to take `-std=c++23`), MSVC 19.34.
+    #[cfg(feature = "parquet")]
+    fn check_cxx23() {
+        const PROBE: &str = "#include <bit>\n#include <cstdint>\n\
+            constexpr int f() { if consteval { return 1; } else { return 0; } }\n\
+            static_assert(f() == 1);\n\
+            std::uint32_t g(std::uint32_t x) { return std::byteswap(x); }\n";
+        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+        let src = out.join("cxx23_probe.cpp");
+        std::fs::write(&src, PROBE).expect("write the C++23 probe");
+        let mut b = cc::Build::new();
+        b.cpp(true).std("c++23").cargo_metadata(false).warnings(false).file(&src);
+        if b.try_compile("rnanoarrow_cxx23_probe").is_ok() {
+            return;
+        }
+        let cxx = b.get_compiler();
+        let version = std::process::Command::new(cxx.path())
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| v.lines().next().map(str::to_string))
+            .unwrap_or_else(|| "version unknown".to_string());
+        println!(
+            "cargo:warning=rnanoarrow (feature parquet) needs C++23: GCC >= 12 or clang >= 17; `{}` \
+             cannot build it. Set CXX, e.g. CXX=g++-13",
+            cxx.path().display()
+        );
+        panic!(
+            "\n\nrnanoarrow's `parquet` feature needs a C++23 compiler: GCC >= 12, clang >= 17 or \
+             MSVC >= 19.34 (it uses `if consteval` and `std::byteswap`).\n\
+             The C++ compiler found was `{}` ({version}), and it cannot build them.\n\
+             Choose a newer one with the CXX environment variable, for example:\n    \
+             CXX=g++-13 cargo build\n\
+             or, to keep it for this project, in .cargo/config.toml:\n    \
+             [env]\n    CXX = \"g++-13\"\n\
+             (CXX_<target triple> sets it for one target only.)\n\n",
+            cxx.path().display()
+        );
     }
 }
